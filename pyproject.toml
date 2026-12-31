@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cityops-mcp"
+version = "0.1.0"
+description = "Klang Valley City Mobility Operations MCP server and hybrid memory engine for Hermes Agent"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "fastmcp>=3.0.0",
+    "mcp>=2.0.0",
+    "pydantic>=2.9.0",
+    "sqlite-vec>=0.1.6",
+    "fastembed>=0.6.0",
+    "pyarrow>=18.0.0",
+    "httpx>=0.27.0",
+    "numpy>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[project.scripts]
+cityops-mcp = "cityops_mcp.server:main"
+cityops-etl = "cityops_mcp.etl:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cityops_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+packages = ["cityops_mcp"]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["sqlite_vec.*", "fastembed.*", "pyarrow.*"]
+ignore_missing_imports = true
