@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from fastmcp import FastMCP
 from fastmcp.client import Client
+
+from cityops_mcp.config import Settings
+from cityops_mcp.embedder import DeterministicHashEmbedder
+from cityops_mcp.etl import run_etl
+from cityops_mcp.server import create_server
 
 
 def _extract_text(call_result: object) -> str:
@@ -272,3 +281,44 @@ async def test_recall_operational_memory_supports_pagination_and_markdown_format
         )
         assert "## Operational Memory Recall" in md
         assert "Notice:" in md
+
+
+async def test_detect_corridor_anomalies_surfaces_prolonged_multi_month_zero_dropout(
+    tmp_path: Path,
+    sample_komuter_od_parquet: Path,
+) -> None:
+    """Prolonged >42-day zero-dropouts retain a pre-outage baseline instead of going silent."""
+    start = dt.date(2026, 8, 1)
+    dates: list[str] = []
+    bus_rkn: list[int] = []
+    for offset in range(122):
+        cur = start + dt.timedelta(days=offset)
+        dates.append(cur.isoformat())
+        # Healthy 3000/day in August, then 90+ consecutive days of 0 readings through November.
+        bus_rkn.append(3000 if offset < 25 else 0)
+
+    headline_path = tmp_path / "prolonged_dropout.parquet"
+    pq.write_table(pa.table({"date": dates, "bus_rkn": bus_rkn}), headline_path)
+
+    settings = Settings.from_env(data_dir_override=tmp_path / "prolonged_data")
+    run_etl(
+        settings=settings,
+        headline_local_path=headline_path,
+        komuter_local_path=sample_komuter_od_parquet,
+    )
+    server = create_server(settings=settings, embedder=DeterministicHashEmbedder(dimension=384))
+    async with Client(server) as client:
+        res = json.loads(
+            _extract_text(
+                await client.call_tool(
+                    "detect_corridor_anomalies",
+                    {
+                        "start_date": "2026-11-28",
+                        "end_date": "2026-11-30",
+                        "lines": ["bus_rkn"],
+                    },
+                )
+            )
+        )
+        assert res["anomalies_found"] == 3
+        assert all(a["anomaly_type"] == "telemetry_zero_dropout" for a in res["anomalies"])
