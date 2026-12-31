@@ -1,0 +1,42 @@
+<evaluation>
+  <qa_pair>
+    <question>Inspect the cityops://schema/catalog resource. How many distinct Malaysian public transport lines are tracked in the transit_lines catalog? Respond with an integer only.</question>
+    <answer>14</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Using the cityops://schema/catalog resource, on what ISO date (YYYY-MM-DD) did the LRT Shah Alam Line (LRT3, code rail_lrt_shah_alam) record its first positive commissioned ridership?</question>
+    <answer>2026-06-29</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Using the cityops://schema/catalog resource, on what ISO date (YYYY-MM-DD) was the MRT Putrajaya Line (rail_mrt_pjy) first commissioned with positive daily ridership?</question>
+    <answer>2022-06-16</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Between 2026-11-15 and 2026-11-27 across the four Klang Valley urban rail lines (rail_lrt_ampang, rail_monorail, rail_lrt_kj, rail_mrt_kajang), on which ISO date (YYYY-MM-DD) did both LRT Ampang and KL Monorail experience simultaneous ridership surges?</question>
+    <answer>2026-11-20</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>For the high-severity surge on LRT Ampang / Sri Petaling Line (rail_lrt_ampang) on 2026-11-20, what was the observed daily ridership count? Respond with an integer only.</question>
+    <answer>268216</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Evaluate Rapid Bus Kuantan (bus_rkn) across 2026-11-28 to 2026-11-30 using detect_corridor_anomalies. What anomaly_type classification is assigned to those three days?</question>
+    <answer>telemetry_zero_dropout</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Using analyze_station_od_flows for outbound KTM Komuter trips departing KL Sentral between 2026-11-20 and 2026-11-27 during hours 07 to 19, which destination station received the highest total passenger volume?</question>
+    <answer>Batu Caves</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Using analyze_station_od_flows for Subang Jaya (both directions) during morning rush hours (07 to 09) across the full month of November 2026 (2026-11-01 to 2026-11-30), which origin station sent the highest number of trips into Subang Jaya?</question>
+    <answer>Shah Alam</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Using analyze_station_od_flows for evening peak (hours 17 to 19) inbound arrivals into Bandar Tasek Selatan across November 2026 (2026-11-01 to 2026-11-30), which origin station ranked first?</question>
+    <answer>Midvalley</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Run correlate_modal_shift with target_date 2026-11-20 and primary_line rail_lrt_ampang. What network_pattern string is returned?</question>
+    <answer>demand_surge_event</answer>
+  </qa_pair>
+</evaluation>
