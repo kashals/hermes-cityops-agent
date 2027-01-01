@@ -34,7 +34,7 @@ flowchart LR
     end
 
     subgraph Client["Hermes Agent Container (MCP Client)"]
-        HA["NousResearch/hermes-agent (Gemini 2.5 Flash, 1M Context)"]
+        HA["NousResearch/hermes-agent (Gemini 3.5 Flash Lite, 1M Context)"]
     end
 
     D1 --> ETL
@@ -157,7 +157,7 @@ Both datasets are free, read-only, require no API keys, and are also indexed und
 
 ### Prerequisites
 
-- Docker Desktop (with Docker Compose v2+) and a free or credit-backed tool-capable LLM API key with at least 64K context (default: `GEMINI_API_KEY` for `gemini-2.5-flash` with 1M context; OpenRouter, Groq, and OpenAI-compatible local Ollama endpoints are also supported).
+- Docker Desktop (with Docker Compose v2+) and a free or credit-backed tool-capable LLM API key with at least 64K context (default: `GEMINI_API_KEY` for `gemini-3.5-flash-lite` with 1M context; OpenRouter, Groq, and OpenAI-compatible local Ollama endpoints are also supported).
 - For local Python execution and tests: Python 3.12+.
 
 ### Option 1: One-Command Docker Compose Setup (Recommended)

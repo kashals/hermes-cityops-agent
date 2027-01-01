@@ -533,7 +533,7 @@ def main() -> None:
         help="'docker' invokes Hermes Agent + cityops-mcp containers; 'local-http' tests live HTTP restart locally.",
     )
     parser.add_argument("--provider", type=str, default=os.getenv("HERMES_PROVIDER", "gemini"))
-    parser.add_argument("--model", type=str, default=os.getenv("HERMES_MODEL", "gemini-2.5-flash"))
+    parser.add_argument("--model", type=str, default=os.getenv("HERMES_MODEL", "gemini-3.5-flash-lite"))
     parser.add_argument("--data-dir", type=Path, default=Path("./data"))
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--log-file", type=Path, default=Path("logs/multi_session_demo.log"))

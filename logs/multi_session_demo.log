@@ -1,7 +1,7 @@
-=== Klang Valley CityOps Multi-Session End-to-End Verification [2026-12-29T17:18:24Z] ===
-Data directory: C:\Users\aakas\Documents\Company Projects\hermes agent\data | Transport: Streamable HTTP (127.0.0.1:8013/mcp)
+=== Klang Valley CityOps Multi-Session Demo (Docker + Hermes Agent) [2027-01-01T09:17:04Z] ===
+Provider: gemini | Model: gemini-3.5-flash-lite
 
-[Step 1] Running real data.gov.my ETL for Shift 1 cutoff (2026-11-27)...
+[Step 1] Staging Shift 1 dataset cutoff (2026-11-27) inside cityops-mcp...
 {
   "dataset_name": "ridership_headline",
   "source_url": "https://storage.data.gov.my/transportation/ridership_headline.parquet",
@@ -16,7 +16,7 @@ Data directory: C:\Users\aakas\Documents\Company Projects\hermes agent\data | Tr
   "injection_payloads_sanitized": 0,
   "min_date": "2019-01-01",
   "max_date": "2026-11-27",
-  "ingested_at": "2026-12-29T17:18:26+00:00"
+  "ingested_at": "2027-01-01T09:17:06+00:00"
 }
 {
   "dataset_name": "ridership_od_komuter",
@@ -32,18 +32,42 @@ Data directory: C:\Users\aakas\Documents\Company Projects\hermes agent\data | Tr
   "injection_payloads_sanitized": 0,
   "min_date": "2026-01-01",
   "max_date": "2026-11-27",
-  "ingested_at": "2026-12-29T17:18:43+00:00"
+  "ingested_at": "2027-01-01T09:17:33+00:00"
 }
 
-[Step 2] MCP Server Process #1 Healthy (PID 100880): {"status": "ok", "analytics_db_exists": true, "memory_db_exists": true, "memory_findings": 0}
-Session 1 Resource Check: cityops://schema/catalog | datasets=2 | license=CC BY 4.0 (Creative Commons Attribution 4.0 International)
-Session 1 Anomalies Detected (2026-11-15..2026-11-27): 15
-Session 1 KL Sentral OD Total (Nov 20-27): 60008 | Top Pair: {'origin': 'KL Sentral', 'destination': 'Batu Caves', 'total_ridership': 5391, 'peak_hour': '11:00', 'peak_hour_ridership': 1285, 'baseline_avg_ridership': 5812.6, 'pct_change_vs_baseline': -7.25}
-  Recorded [created] id=1 key=anomaly:bus_rkn:telemetry_zero_dropout:2026-11 rev=1
-  Recorded [created] fact id=2
-[Step 3] Terminated MCP Server Process #1 (PID 100880) to simulate full restart.
+[Step 2] Running Hermes Agent Session 1 (Shift 1 Monitoring)...
+--- HERMES SESSION 1 OUTPUT ---
+SHIFT 1 CITY OPERATIONS SUMMARY (Data Window up to 2026-11-27)
 
-[Step 4] Advancing live data.gov.my ETL feed to Shift 2 cutoff (2026-11-30)...
+1. Shift Window and Data Health
+- Evaluated Date Range: 2026-11-15 to 2026-11-27.
+- Data Health Snapshot: Headline ridership table contains 40,432 rows (spanning 2019-01-01 to 2026-11-27) and Komuter OD table contains 1,583,959 rows (spanning 2026-01-01 to 2026-11-27). All latest parquet sources ingested successfully with zero quarantined rows.
+- Memory Inventory: 0 prior findings recalled (clean operational start).
+
+2. Recalled Incidents and Status Updates
+- No prior active operational findings were found in persistent memory for this query sector. Four new findings have been initialized for Shift 1.
+
+3. New Corridor Anomalies and Modal Correlation
+- Rapid Bus Kuantan (bus_rkn): Experienced persistent daily telemetry zero dropouts (0 observed vs 1,627.5 expected baseline; z = -8.73, -100%) across the entire window (Nov 15-27). Classified as a high-severity telemetry transmission/ingestion failure.
+- LRT Ampang / Sri Petaling Line (rail_lrt_ampang): Recorded a significant demand surge on November 20, 2026 (268,216 riders vs 222,124.5 baseline; z = +4.15, +20.75%).
+- KL Monorail (rail_monorail): Co-registered a moderate ridership surge on November 20, 2026 (70,277 riders vs 62,056.5 baseline; z = +2.65, +13.25%).
+- Modal Correlation Analysis (Nov 20): Correlating LRT Ampang/Sri Petaling with parallel bus and rail corridors confirmed it was an isolated demand surge event (Pearson r = 0.73 - 0.95 across core lines with normal variance) rather than a network-wide disruption or parallel bus spillover.
+
+4. Station-Level Hourly Bottlenecks (KL Sentral KTM Komuter OD)
+- Window Volume (Nov 20-27, hours 07:00-19:00): 60,008 total passengers.
+- Peak Morning Hour: 08:00 with 10,191 passengers (+6.42% vs baseline).
+- Peak Evening Hour: 18:00 with 8,093 passengers (+11.46% vs baseline).
+- Key OD Shifts: Tanjong Malim -> KL Sentral experienced strong outbound/inbound volume shifts with peak evening surges (+54.17% on KL Sentral to Tanjong Malim), while Batu Caves routes showed mild softening (-17.22% inbound).
+
+5. Recommended Municipal and Traffic Operations Actions
+- Rapid Bus Kuantan: Immediately dispatch an engineering ticket to Prasarana / data.gov.my ingestion pipelines to diagnose and restore automated GTFS-RT / AVL telemetry feeds for bus_rkn.
+- LRT Ampang & Monorail: Coordinate with Rapid Rail station operations to inspect platform crowd control and headway spacing during Friday evening peaks (notably November 20 event patterns).
+- KTM Komuter: Monitor platform dwell times at KL Sentral during the 08:00 morning peak and 18:00 evening peak, accommodating the heightened Tanjong Malim corridor demand.
+
+[Step 3] Restarting cityops-mcp and hermes containers to prove persistent memory...
+Post-restart /health: {"status": "ok", "analytics_db_exists": true, "memory_db_exists": true, "memory_findings": 4, "sqlite_vec_version": "v0.1.9"}
+
+[Step 4] Advancing data feed to Shift 2 cutoff (2026-11-30)...
 {
   "dataset_name": "ridership_headline",
   "source_url": "https://storage.data.gov.my/transportation/ridership_headline.parquet",
@@ -58,7 +82,7 @@ Session 1 KL Sentral OD Total (Nov 20-27): 60008 | Top Pair: {'origin': 'KL Sent
   "injection_payloads_sanitized": 0,
   "min_date": "2019-01-01",
   "max_date": "2026-11-30",
-  "ingested_at": "2026-12-29T17:18:52+00:00"
+  "ingested_at": "2027-01-01T09:18:17+00:00"
 }
 {
   "dataset_name": "ridership_od_komuter",
@@ -74,36 +98,83 @@ Session 1 KL Sentral OD Total (Nov 20-27): 60008 | Top Pair: {'origin': 'KL Sent
   "injection_payloads_sanitized": 0,
   "min_date": "2026-01-01",
   "max_date": "2026-11-30",
-  "ingested_at": "2026-12-29T17:19:16+00:00"
+  "ingested_at": "2027-01-01T09:18:44+00:00"
 }
 
-[Step 5] MCP Server Process #2 Healthy after restart (PID 104140): {"status": "ok", "analytics_db_exists": true, "memory_db_exists": true, "memory_findings": 2}
-Session 2 Post-Restart Memory Recall: 2 persisted findings recovered
-Session 2 New Window Anomalies (2026-11-28..2026-11-30): 3
-  Shift 2 Upsert [updated] id=1 key=anomaly:bus_rkn:telemetry_zero_dropout:2026-11 rev=2 status=escalated revisions_logged=1
-Session 2 Modal Correlation (2026-11-30 rail_lrt_ampang): primary_pct=-3.18% pattern=baseline_within_normal_band
-Final Health Snapshot: headline_max=2026-11-30 komuter_max=2026-11-30 findings=2 entities=3 revisions=1
+[Step 5] Running Hermes Agent Session 2 (Post-Restart Recall and In-Place Escalation)...
+--- HERMES SESSION 2 OUTPUT ---
+KLANG VALLEY CITY MOBILITY OPERATIONS — SHIFT 2 EXECUTIVE HANDOVER SUMMARY
 
-[Step 6] Persisted SQLite Memory Store Audit (cityops_memory.db):
+1. SHIFT WINDOW AND DATA HEALTH
+- Operating Window: November 28, 2026 through November 30, 2026 (post-server restart ingestion up to 2026-11-30).
+- Data Health Snapshot:
+  - Headline Ridership Rows: 40,474 (max date 2026-11-30).
+  - KTM Komuter OD Rows: 1,594,847 (max date 2026-11-30).
+  - ETL Quality Audit: Headline dataset flagged 351 zero-dropout instances; Komuter OD dataset verified clean with 0 quarantined rows.
+
+2. RECALLED INCIDENTS AND STATUS UPDATES
+- Rapid Bus Kuantan Telemetry Zero Dropout (Incident Key: anomaly:bus_rkn:telemetry_zero_dropout:2026-11):
+  - Prior Context (Shift 1): Recorded as Revision 1 (Open, High Severity) covering Nov 15-27 with zero ridership reported (observed 0 vs baseline 1,627.5, z = -8.73).
+  - Shift 2 Update: Persisted across Nov 28, Nov 29, and Nov 30, 2026 with continuous zero telemetry.
+  - Action Taken: Updated in place to Revision 2, status escalated to 'escalated' via record_operational_finding.
+- KL Sentral KTM Komuter OD Baseline (Finding Key: fact:kl_sentral:komuter_od_baseline:2026-11):
+  - Prior Context (Shift 1): Revision 1 covering Nov 20-27 (60,008 total window ridership; peak morning 08:00 at 10,191 riders; peak evening 18:00 at 8,093 riders).
+  - Shift 2 Update: Updated to Revision 2 for the Nov 28-30 window (22,421 total window ridership; peak morning 08:00 at 2,196 riders; peak evening 18:00 at 1,898 riders). Status maintained as 'monitoring'.
+- LRT Ampang / Sri Petaling & KL Monorail Surges (Nov 20):
+  - Verified as isolated historical demand surge events from Shift 1; no recurring anomalous surges detected in the Nov 28-30 window.
+
+3. NEW CORRIDOR ANOMALIES AND MODAL CORRELATION
+- Corridor Anomalies: `detect_corridor_anomalies` evaluated 14 transit lines across Nov 28-30 and identified continuous telemetry zero-dropout flags for Rapid Bus Kuantan (`bus_rkn`) on Nov 28, Nov 29, and Nov 30 (z = -8.73, -100% change). No other core Klang Valley rail or bus corridor anomalies breached the robust z-score threshold (z >= 2.0).
+
+4. STATION-LEVEL HOURLY BOTTLENECK ANALYSIS (KL SENTRAL)
+- Total KL Sentral Komuter Volume (Nov 28-30): 22,421 passengers.
+- Top Origin-Destination Flow Shifts:
+  - Tanjong Malim -> KL Sentral Inbound: 1,946 passengers, peak hour 11:00 (238 riders), +57.58% vs baseline average (1,234.9). This represents a notable morning/midday loading surge.
+  - KL Sentral -> Tanjong Malim Outbound: 2,232 passengers, peak hour 22:00 (214 riders), +33.49% vs baseline average (1,672.1).
+  - Mid Valley -> KL Sentral / Local urban links showed stable or moderate variations.
+- Hourly Load Profile:
+  - Morning Peak: 08:00 hour recorded 2,196 total riders (-43.13% vs weekday baseline due to weekend overlap in the 3-day window).
+  - Evening Peak: 18:00 hour recorded 1,898 total riders (-35.59% vs baseline).
+
+5. RECOMMENDED MUNICIPAL AND TRAFFIC OPERATIONS ACTIONS
+1. Urgent IT Escalation with Prasarana Malaysia: Immediately dispatch a technical ticket regarding Rapid Bus Kuantan (`bus_rkn`) telemetry feed transmission failures, as automated API reporting has completely flatlined at zero since mid-November.
+2. KTM Komuter Capacity Monitoring: Monitor the Tanjong Malim to KL Sentral inbound corridor (+57.58% surge) during morning and midday operations to prevent platform crowding at KL Sentral.
+3. Feeder Bus Coordination: Ensure rapid bus dispatchers maintain standby capacity at KL Sentral during peak evening hours (18:00 - 19:00) to absorb arriving commuter waves smoothly.
+
+[Step 6] Post-Session-2 Memory Database Audit...
 {
   "findings": [
     {
       "finding_id": 1,
       "incident_key": "anomaly:bus_rkn:telemetry_zero_dropout:2026-11",
-      "finding_type": "incident",
-      "title": "Rapid Bus Kuantan telemetry_zero_dropout (2026-11-28..2026-11-30)",
-      "severity": "critical",
+      "title": "Rapid Bus Kuantan Continuous Telemetry Zero Dropout (Persisting through Nov 30)",
+      "severity": "high",
       "status": "escalated",
       "revision": 2
     },
     {
       "finding_id": 2,
-      "incident_key": "fact:kl_sentral:top_corridor:2026-11",
-      "finding_type": "fact",
-      "title": "KL Sentral dominant Komuter interchange pair (Nov 2026)",
+      "incident_key": "anomaly:rail_lrt_ampang:surge:2026-11",
+      "title": "LRT Ampang / Sri Petaling Line Ridership Surge (Nov 20)",
+      "severity": "high",
+      "status": "open",
+      "revision": 1
+    },
+    {
+      "finding_id": 3,
+      "incident_key": "anomaly:rail_monorail:surge:2026-11",
+      "title": "KL Monorail Ridership Surge (Nov 20)",
+      "severity": "medium",
+      "status": "open",
+      "revision": 1
+    },
+    {
+      "finding_id": 4,
+      "incident_key": "fact:kl_sentral:komuter_od_baseline:2026-11",
+      "title": "KL Sentral KTM Komuter OD Flow and Peak-Hour Baseline (Nov 28-30)",
       "severity": "low",
       "status": "monitoring",
-      "revision": 1
+      "revision": 2
     }
   ],
   "revisions": [
@@ -113,8 +184,17 @@ Final Health Snapshot: headline_max=2026-11-30 komuter_max=2026-11-30 findings=2
       "previous_status": "open",
       "new_status": "escalated",
       "previous_severity": "high",
-      "new_severity": "critical",
-      "change_reason": "Persisted across newly arrived dates 2026-11-28, 2026-11-29, 2026-11-30 after shift restart"
+      "new_severity": "high",
+      "change_reason": "Persisted through Nov 28-30, 2026 window with continuous zero ridership (z = -8.73)"
+    },
+    {
+      "finding_id": 4,
+      "revision": 2,
+      "previous_status": "monitoring",
+      "new_status": "monitoring",
+      "previous_severity": "low",
+      "new_severity": "low",
+      "change_reason": "Shift 2 update: KL Sentral Komuter baseline updated with Nov 28-30 window data showing weekend/weekday mix totaling 22,421 passengers with Tanjong Malim inbound surge (+57.58%)"
     }
   ]
 }

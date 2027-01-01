@@ -26,7 +26,7 @@ Use this runbook to record an unlisted YouTube, Loom, or Google Drive walkthroug
   - Mention why you chose `storage.data.gov.my` Parquet endpoints over `api.data.gov.my` REST routes (live probing caught HTTP 504 timeouts on dynamic endpoints, whereas Parquet bulk endpoints return fast HTTP 200 without keys and pair macro corridor drops with hourly station drilldowns).
 - **Walk the Architecture Diagram:** Point to `README.md` (or `graphify-out/graph.html`):
   - `cityops-mcp` container (PyArrow ETL + FastMCP Streamable HTTP server + dual SQLite databases on persistent Docker volume).
-  - `hermes` container (`nousresearch/hermes-agent:latest`) connecting as MCP client over `http://cityops-mcp:8000/mcp` using Gemini 2.5 Flash (1M context window).
+  - `hermes` container (`nousresearch/hermes-agent:latest`) connecting as MCP client over `http://cityops-mcp:8000/mcp` using Gemini 3.5 Flash Lite (1M context window).
 
 ---
 
