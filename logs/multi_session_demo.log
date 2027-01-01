@@ -1,0 +1,120 @@
+=== Klang Valley CityOps Multi-Session End-to-End Verification [2026-12-29T17:18:24Z] ===
+Data directory: C:\Users\aakas\Documents\Company Projects\hermes agent\data | Transport: Streamable HTTP (127.0.0.1:8013/mcp)
+
+[Step 1] Running real data.gov.my ETL for Shift 1 cutoff (2026-11-27)...
+{
+  "dataset_name": "ridership_headline",
+  "source_url": "https://storage.data.gov.my/transportation/ridership_headline.parquet",
+  "cutoff_date": "2026-11-27",
+  "rows_raw": 2891,
+  "rows_loaded": 40432,
+  "duplicates_removed": 0,
+  "pre_launch_nulls_preserved": 12165,
+  "in_service_missing_imputed": 0,
+  "zero_dropouts_flagged": 348,
+  "rows_quarantined": 0,
+  "injection_payloads_sanitized": 0,
+  "min_date": "2019-01-01",
+  "max_date": "2026-11-27",
+  "ingested_at": "2026-12-29T17:18:26+00:00"
+}
+{
+  "dataset_name": "ridership_od_komuter",
+  "source_url": "https://storage.data.gov.my/transportation/ktmb/komuter_2026.parquet",
+  "cutoff_date": "2026-11-27",
+  "rows_raw": 1699697,
+  "rows_loaded": 1583959,
+  "duplicates_removed": 0,
+  "pre_launch_nulls_preserved": 0,
+  "in_service_missing_imputed": 0,
+  "zero_dropouts_flagged": 0,
+  "rows_quarantined": 0,
+  "injection_payloads_sanitized": 0,
+  "min_date": "2026-01-01",
+  "max_date": "2026-11-27",
+  "ingested_at": "2026-12-29T17:18:43+00:00"
+}
+
+[Step 2] MCP Server Process #1 Healthy (PID 100880): {"status": "ok", "analytics_db_exists": true, "memory_db_exists": true, "memory_findings": 0}
+Session 1 Resource Check: cityops://schema/catalog | datasets=2 | license=CC BY 4.0 (Creative Commons Attribution 4.0 International)
+Session 1 Anomalies Detected (2026-11-15..2026-11-27): 15
+Session 1 KL Sentral OD Total (Nov 20-27): 60008 | Top Pair: {'origin': 'KL Sentral', 'destination': 'Batu Caves', 'total_ridership': 5391, 'peak_hour': '11:00', 'peak_hour_ridership': 1285, 'baseline_avg_ridership': 5812.6, 'pct_change_vs_baseline': -7.25}
+  Recorded [created] id=1 key=anomaly:bus_rkn:telemetry_zero_dropout:2026-11 rev=1
+  Recorded [created] fact id=2
+[Step 3] Terminated MCP Server Process #1 (PID 100880) to simulate full restart.
+
+[Step 4] Advancing live data.gov.my ETL feed to Shift 2 cutoff (2026-11-30)...
+{
+  "dataset_name": "ridership_headline",
+  "source_url": "https://storage.data.gov.my/transportation/ridership_headline.parquet",
+  "cutoff_date": "2026-11-30",
+  "rows_raw": 2891,
+  "rows_loaded": 40474,
+  "duplicates_removed": 0,
+  "pre_launch_nulls_preserved": 12165,
+  "in_service_missing_imputed": 0,
+  "zero_dropouts_flagged": 351,
+  "rows_quarantined": 0,
+  "injection_payloads_sanitized": 0,
+  "min_date": "2019-01-01",
+  "max_date": "2026-11-30",
+  "ingested_at": "2026-12-29T17:18:52+00:00"
+}
+{
+  "dataset_name": "ridership_od_komuter",
+  "source_url": "https://storage.data.gov.my/transportation/ktmb/komuter_2026.parquet",
+  "cutoff_date": "2026-11-30",
+  "rows_raw": 1699697,
+  "rows_loaded": 1594847,
+  "duplicates_removed": 0,
+  "pre_launch_nulls_preserved": 0,
+  "in_service_missing_imputed": 0,
+  "zero_dropouts_flagged": 0,
+  "rows_quarantined": 0,
+  "injection_payloads_sanitized": 0,
+  "min_date": "2026-01-01",
+  "max_date": "2026-11-30",
+  "ingested_at": "2026-12-29T17:19:16+00:00"
+}
+
+[Step 5] MCP Server Process #2 Healthy after restart (PID 104140): {"status": "ok", "analytics_db_exists": true, "memory_db_exists": true, "memory_findings": 2}
+Session 2 Post-Restart Memory Recall: 2 persisted findings recovered
+Session 2 New Window Anomalies (2026-11-28..2026-11-30): 3
+  Shift 2 Upsert [updated] id=1 key=anomaly:bus_rkn:telemetry_zero_dropout:2026-11 rev=2 status=escalated revisions_logged=1
+Session 2 Modal Correlation (2026-11-30 rail_lrt_ampang): primary_pct=-3.18% pattern=baseline_within_normal_band
+Final Health Snapshot: headline_max=2026-11-30 komuter_max=2026-11-30 findings=2 entities=3 revisions=1
+
+[Step 6] Persisted SQLite Memory Store Audit (cityops_memory.db):
+{
+  "findings": [
+    {
+      "finding_id": 1,
+      "incident_key": "anomaly:bus_rkn:telemetry_zero_dropout:2026-11",
+      "finding_type": "incident",
+      "title": "Rapid Bus Kuantan telemetry_zero_dropout (2026-11-28..2026-11-30)",
+      "severity": "critical",
+      "status": "escalated",
+      "revision": 2
+    },
+    {
+      "finding_id": 2,
+      "incident_key": "fact:kl_sentral:top_corridor:2026-11",
+      "finding_type": "fact",
+      "title": "KL Sentral dominant Komuter interchange pair (Nov 2026)",
+      "severity": "low",
+      "status": "monitoring",
+      "revision": 1
+    }
+  ],
+  "revisions": [
+    {
+      "finding_id": 1,
+      "revision": 2,
+      "previous_status": "open",
+      "new_status": "escalated",
+      "previous_severity": "high",
+      "new_severity": "critical",
+      "change_reason": "Persisted across newly arrived dates 2026-11-28, 2026-11-29, 2026-11-30 after shift restart"
+    }
+  ]
+}

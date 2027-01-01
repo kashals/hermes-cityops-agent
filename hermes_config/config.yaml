@@ -1,0 +1,23 @@
+_config_version: 61
+
+# Hermes Agent client configuration for Klang Valley City Mobility Operations.
+# Mounted into /opt/data/config.yaml inside the nousresearch/hermes-agent container.
+
+database:
+  # DELETE journal mode prevents WAL locking issues on Windows/macOS container mounts.
+  journal_mode: "delete"
+
+model:
+  provider: "gemini"
+  default: "gemini-2.5-flash"
+  context_length: 1000000
+
+memory:
+  # Persistent vector + FTS5 hybrid memory lives in cityops-mcp (sqlite-vec).
+  memory_enabled: true
+  user_profile_enabled: false
+
+mcp_servers:
+  cityops:
+    url: "http://cityops-mcp:8000/mcp"
+    timeout: 60

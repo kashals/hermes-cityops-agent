@@ -1,0 +1,58 @@
+services:
+  cityops-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cityops-mcp
+    restart: unless-stopped
+    environment:
+      CITYOPS_DATA_DIR: /app/data
+      CITYOPS_MCP_HOST: 0.0.0.0
+      CITYOPS_MCP_PORT: "8000"
+      CITYOPS_EMBEDDER: ${CITYOPS_EMBEDDER:-fastembed}
+      CITYOPS_EMBEDDING_MODEL: ${CITYOPS_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      CITYOPS_CUTOFF_DATE: ${CITYOPS_CUTOFF_DATE:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - cityops_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - cityops-net
+
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    container_name: cityops-hermes
+    restart: unless-stopped
+    depends_on:
+      cityops-mcp:
+        condition: service_healthy
+    environment:
+      HERMES_UID: ${HERMES_UID:-10000}
+      HERMES_GID: ${HERMES_GID:-10000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - hermes_state:/opt/data
+      - ./hermes_config/config.yaml:/opt/data/config.yaml:ro
+      - ./hermes_config/SOUL.md:/opt/data/SOUL.md:ro
+    command: ["gateway", "run"]
+    networks:
+      - cityops-net
+
+volumes:
+  cityops_data:
+  hermes_state:
+
+networks:
+  cityops-net:
+    driver: bridge
