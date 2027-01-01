@@ -69,7 +69,7 @@ def _wait_for_health(url: str, timeout_s: float = 45.0) -> dict[str, object]:
             if resp.status_code == 200:
                 data: dict[str, object] = resp.json()
                 return data
-        except Exception as exc:  # noqa: BLE001
+        except (httpx.HTTPError, OSError, ValueError) as exc:
             last_err = str(exc)
         time.sleep(1.0)
     raise TimeoutError(f"MCP server health endpoint {url} did not become ready: {last_err}")
@@ -327,7 +327,7 @@ async def _run_mcp_protocol_session_2(mcp_url: str, log: list[str]) -> None:
                     "finding_type": "incident",
                     "title": f"{latest['line_name']} {latest['anomaly_type']} ({dates[0]}..{dates[-1]})",
                     "summary": (
-                        f"Shift 2 update for {latest['line_name']} ({latest['line_code']}): "
+                        f"Shift 2 observation for {latest['line_name']} ({latest['line_code']}): "
                         f"persisted across {len(dates)} new day(s) ({', '.join(dates)}), "
                         f"latest observed={latest['observed_ridership']} vs baseline={latest['expected_baseline']}."
                     ),

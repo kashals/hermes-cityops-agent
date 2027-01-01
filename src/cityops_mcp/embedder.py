@@ -6,7 +6,10 @@ import hashlib
 import math
 import re
 from collections.abc import Sequence
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from fastembed import TextEmbedding
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 
@@ -61,13 +64,13 @@ class FastEmbedder:
     def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5", dimension: int = 384) -> None:
         self._model_name = model_name
         self._dim = dimension
-        self._model: object | None = None
+        self._model: TextEmbedding | None = None
 
     @property
     def dimension(self) -> int:
         return self._dim
 
-    def _ensure_loaded(self) -> object:
+    def _ensure_loaded(self) -> TextEmbedding:
         if self._model is None:
             from fastembed import TextEmbedding
 
@@ -77,10 +80,7 @@ class FastEmbedder:
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
-        from fastembed import TextEmbedding
-
         model = self._ensure_loaded()
-        assert isinstance(model, TextEmbedding)
         results: list[list[float]] = []
         for arr in model.embed(list(texts)):
             vec = [float(x) for x in arr.tolist()]

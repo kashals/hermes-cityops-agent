@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Annotated
 
 from fastmcp import FastMCP
 from pydantic import Field, ValidationError
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -17,6 +20,7 @@ from cityops_mcp.analytics import CityOpsAnalytics
 from cityops_mcp.catalog import get_catalog_metadata, get_health_snapshot
 from cityops_mcp.config import Settings
 from cityops_mcp.embedder import Embedder, build_embedder
+from cityops_mcp.http_middleware import SecurityHeadersMiddleware
 from cityops_mcp.memory import HybridMemoryStore
 from cityops_mcp.models import (
     AnalyzeStationOdInput,
@@ -37,6 +41,17 @@ from cityops_mcp.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ALLOWED_HTTP_HOSTS: tuple[str, ...] = ("cityops-mcp",)
+MAX_MCP_REQUEST_BODY_BYTES = 1_048_576
+
+
+def _storage_error_json(operation: str) -> str:
+    return _error_json(
+        code="storage_error",
+        error=f"Operational storage is unavailable during {operation}.",
+        suggestion="Check container logs and verify SQLite volume permissions before retrying.",
+    )
 
 
 def _error_json(code: str, error: str, suggestion: str) -> str:
@@ -121,14 +136,19 @@ def create_server(
 
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> JSONResponse:
-        counts = memory.get_counts()
+        try:
+            counts = memory.get_counts()
+            vec_version = memory.get_vec_version()
+        except sqlite3.Error:
+            logger.exception("Health check failed while querying operational memory store")
+            return JSONResponse({"status": "error", "code": "storage_error"}, status_code=503)
         return JSONResponse(
             {
                 "status": "ok",
                 "analytics_db_exists": cfg.analytics_db_path.exists(),
                 "memory_db_exists": cfg.memory_db_path.exists(),
                 "memory_findings": counts[0],
-                "sqlite_vec_version": memory.get_vec_version(),
+                "sqlite_vec_version": vec_version,
             }
         )
 
@@ -143,7 +163,11 @@ def create_server(
         mime_type="application/json",
     )
     def read_schema_catalog() -> str:
-        return json.dumps(get_catalog_metadata(cfg.analytics_db_path), indent=2)
+        try:
+            return json.dumps(get_catalog_metadata(cfg.analytics_db_path), indent=2)
+        except sqlite3.Error:
+            logger.exception("Failed reading catalog metadata from analytics store")
+            return _storage_error_json("catalog lookup")
 
     @mcp.tool(
         name="detect_corridor_anomalies",
@@ -200,6 +224,9 @@ def create_server(
                 error="Analytics database has not been ingested yet.",
                 suggestion="Run `cityops-etl` to download and clean the data.gov.my datasets.",
             )
+        except sqlite3.Error:
+            logger.exception("Storage error in detect_corridor_anomalies")
+            return _storage_error_json("anomaly detection")
 
     @mcp.tool(
         name="analyze_station_od_flows",
@@ -252,6 +279,9 @@ def create_server(
                 error="Analytics database has not been ingested yet.",
                 suggestion="Run `cityops-etl` to ingest the Komuter OD Parquet dataset.",
             )
+        except sqlite3.Error:
+            logger.exception("Storage error in analyze_station_od_flows")
+            return _storage_error_json("station OD flow analysis")
 
     @mcp.tool(
         name="correlate_modal_shift",
@@ -292,6 +322,9 @@ def create_server(
                 error="Analytics database has not been ingested yet.",
                 suggestion="Run `cityops-etl` before correlating corridors.",
             )
+        except sqlite3.Error:
+            logger.exception("Storage error in correlate_modal_shift")
+            return _storage_error_json("modal shift correlation")
 
     @mcp.tool(
         name="record_operational_finding",
@@ -371,6 +404,9 @@ def create_server(
                     "status in {open, escalated, monitoring, resolved}."
                 ),
             )
+        except sqlite3.Error:
+            logger.exception("Storage error in record_operational_finding")
+            return _storage_error_json("memory recording")
 
     @mcp.tool(
         name="recall_operational_memory",
@@ -426,6 +462,9 @@ def create_server(
                 error=str(exc),
                 suggestion="Check finding_types and status_filter enum values.",
             )
+        except sqlite3.Error:
+            logger.exception("Storage error in recall_operational_memory")
+            return _storage_error_json("memory recall")
 
     @mcp.tool(
         name="get_data_health_snapshot",
@@ -439,15 +478,44 @@ def create_server(
     )
     def get_data_health_snapshot_tool() -> str:
         """Return latest ingested date watermarks, ETL cleaning audit counters, and memory inventory counts."""
-        snapshot = get_health_snapshot(
-            db_path=cfg.analytics_db_path,
-            memory_counts=memory.get_counts(),
-            memory_db_exists=cfg.memory_db_path.exists(),
-            sqlite_vec_version=memory.get_vec_version(),
-        )
-        return snapshot.model_dump_json(indent=2)
+        try:
+            snapshot = get_health_snapshot(
+                db_path=cfg.analytics_db_path,
+                memory_counts=memory.get_counts(),
+                memory_db_exists=cfg.memory_db_path.exists(),
+                sqlite_vec_version=memory.get_vec_version(),
+            )
+            return snapshot.model_dump_json(indent=2)
+        except sqlite3.Error:
+            logger.exception("Storage error in get_data_health_snapshot")
+            return _storage_error_json("health snapshot lookup")
 
     return mcp
+
+
+def build_http_app(server: FastMCP, path: str = "/mcp") -> Starlette:
+    """Builds the hardened Streamable HTTP ASGI app with security headers and host/origin guards."""
+    return server.http_app(
+        path=path,
+        middleware=[Middleware(SecurityHeadersMiddleware)],
+        host_origin_protection=True,
+        allowed_hosts=list(DEFAULT_ALLOWED_HTTP_HOSTS),
+        max_request_body_size=MAX_MCP_REQUEST_BODY_BYTES,
+    )
+
+
+def run_http_server(server: FastMCP, host: str, port: int, path: str = "/mcp") -> None:
+    """Runs FastMCP over Streamable HTTP with security headers and DNS-rebinding protection."""
+    server.run(
+        transport="http",
+        host=host,
+        port=port,
+        path=path,
+        middleware=[Middleware(SecurityHeadersMiddleware)],
+        host_origin_protection=True,
+        allowed_hosts=list(DEFAULT_ALLOWED_HTTP_HOSTS),
+        show_banner=False,
+    )
 
 
 def main() -> None:
@@ -470,7 +538,7 @@ def main() -> None:
     if args.transport == "http":
         host = args.host or cfg.mcp_host
         port = args.port or cfg.mcp_port
-        server.run(transport="http", host=host, port=port, path="/mcp", show_banner=False)
+        run_http_server(server, host=host, port=port, path="/mcp")
     else:
         server.run(transport="stdio", show_banner=False)
 

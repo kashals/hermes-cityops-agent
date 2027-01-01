@@ -142,6 +142,8 @@ class HybridMemoryStore:
 
     def _init_schema(self, conn: sqlite3.Connection) -> None:
         dim = self._embedder.dimension
+        if isinstance(dim, bool) or not isinstance(dim, int) or not (1 <= dim <= 4096):
+            raise ValueError(f"Invalid embedding dimension {dim!r}; expected integer in 1..4096.")
         conn.executescript(
             f"""
             CREATE TABLE IF NOT EXISTS entities (
@@ -523,7 +525,8 @@ class HybridMemoryStore:
                         now,
                     ),
                 )
-                assert cur.lastrowid is not None
+                if cur.lastrowid is None:
+                    raise RuntimeError("SQLite INSERT into findings did not return a rowid.")
                 new_id = int(cur.lastrowid)
                 for ent in canonical_entities:
                     conn.execute(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,6 +155,12 @@ DATA_GOV_MY_ATTRIBUTION = (
     "(Ministry of Transport Malaysia, Prasarana Malaysia, KTMB) and indexed via PasarAPI."
 )
 
+VALID_EMBEDDER_BACKENDS = frozenset({"fastembed", "hash"})
+DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+_MIN_DOWNLOAD_BYTES = 1024
+_MAX_DOWNLOAD_BYTES_CEILING = 500 * 1024 * 1024
+_MAX_EMBEDDING_DIM = 4096
+
 
 @dataclass(frozen=True, slots=True)
 class Settings:
@@ -171,6 +178,28 @@ class Settings:
     semantic_dedup_threshold: float
     mcp_host: str
     mcp_port: int
+    max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES
+
+    def __post_init__(self) -> None:
+        if self.embedder_backend not in VALID_EMBEDDER_BACKENDS:
+            allowed = ", ".join(sorted(VALID_EMBEDDER_BACKENDS))
+            raise ValueError(f"Unsupported CITYOPS_EMBEDDER '{self.embedder_backend}'. Expected one of: {allowed}.")
+        if not self.embedding_model:
+            raise ValueError("CITYOPS_EMBEDDING_MODEL must not be empty.")
+        if isinstance(self.embedding_dim, bool) or not (1 <= self.embedding_dim <= _MAX_EMBEDDING_DIM):
+            raise ValueError(f"CITYOPS_EMBEDDING_DIM must be between 1 and {_MAX_EMBEDDING_DIM}.")
+        if not math.isfinite(self.semantic_dedup_threshold) or not (0.0 < self.semantic_dedup_threshold <= 1.0):
+            raise ValueError("CITYOPS_SEMANTIC_DEDUP_THRESHOLD must be a finite float in (0.0, 1.0].")
+        if not self.mcp_host.strip():
+            raise ValueError("CITYOPS_MCP_HOST must not be empty.")
+        if isinstance(self.mcp_port, bool) or not (1 <= self.mcp_port <= 65535):
+            raise ValueError("CITYOPS_MCP_PORT must be between 1 and 65535.")
+        if isinstance(self.max_download_bytes, bool) or not (
+            _MIN_DOWNLOAD_BYTES <= self.max_download_bytes <= _MAX_DOWNLOAD_BYTES_CEILING
+        ):
+            raise ValueError(
+                f"CITYOPS_MAX_DOWNLOAD_BYTES must be between {_MIN_DOWNLOAD_BYTES} and {_MAX_DOWNLOAD_BYTES_CEILING}."
+            )
 
     @classmethod
     def from_env(cls, data_dir_override: Path | None = None) -> Settings:
@@ -192,6 +221,7 @@ class Settings:
             embedding_model=os.getenv("CITYOPS_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5").strip(),
             embedding_dim=int(os.getenv("CITYOPS_EMBEDDING_DIM", "384")),
             semantic_dedup_threshold=float(os.getenv("CITYOPS_SEMANTIC_DEDUP_THRESHOLD", "0.88")),
-            mcp_host=os.getenv("CITYOPS_MCP_HOST", "0.0.0.0"),
+            mcp_host=os.getenv("CITYOPS_MCP_HOST", "0.0.0.0").strip(),
             mcp_port=int(os.getenv("CITYOPS_MCP_PORT", "8000")),
+            max_download_bytes=int(os.getenv("CITYOPS_MAX_DOWNLOAD_BYTES", str(DEFAULT_MAX_DOWNLOAD_BYTES))),
         )

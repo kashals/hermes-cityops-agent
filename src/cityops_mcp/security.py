@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
+import socket
 import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -75,17 +77,47 @@ class SanitizedText:
 
 
 def validate_dataset_url(url: str) -> str:
-    """Enforces HTTPS and an explicit host allowlist to prevent SSRF via config tampering."""
-    parsed = urlparse(url.strip())
+    """Enforces HTTPS, port 443, no userinfo, and an explicit host allowlist to prevent SSRF."""
+    candidate = url.strip()
+    parsed = urlparse(candidate)
     if parsed.scheme != "https":
         logger.warning("Blocked non-HTTPS dataset URL scheme=%s", parsed.scheme)
         raise ValueError(f"Dataset URL must use https scheme, got '{parsed.scheme}'.")
+    if parsed.username is not None or parsed.password is not None:
+        logger.warning("Blocked dataset URL containing embedded userinfo credentials")
+        raise ValueError("Dataset URL must not contain embedded userinfo credentials.")
+    if parsed.port not in (None, 443):
+        logger.warning("Blocked dataset URL with non-standard port=%s", parsed.port)
+        raise ValueError(f"Dataset URL must use default HTTPS port 443, got '{parsed.port}'.")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_DATASET_HOSTS:
         logger.warning("Blocked untrusted dataset host=%s", host)
         allowed = ", ".join(sorted(ALLOWED_DATASET_HOSTS))
         raise ValueError(f"Dataset host '{host}' is not in allowlist ({allowed}).")
-    return url.strip()
+    return candidate
+
+
+def verify_host_resolves_public(host: str) -> None:
+    """Rejects hosts whose DNS records resolve to private, loopback, link-local, or reserved IPs."""
+    try:
+        addr_infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve dataset host '{host}': {exc}") from exc
+
+    if not addr_infos:
+        raise ValueError(f"Dataset host '{host}' resolved to no IP addresses.")
+
+    for _, _, _, _, sockaddr in addr_infos:
+        raw_ip = str(sockaddr[0])
+        parsed_ip = ipaddress.ip_address(raw_ip)
+        effective_ip = (
+            parsed_ip.ipv4_mapped
+            if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
+            else parsed_ip
+        )
+        if not effective_ip.is_global or effective_ip.is_multicast:
+            logger.warning("Blocked dataset host '%s' resolving to non-public IP %s", host, raw_ip)
+            raise ValueError(f"Dataset host '{host}' resolved to non-public address '{raw_ip}'.")
 
 
 def sanitize_untrusted_text(raw: str, max_length: int = 4000) -> SanitizedText:

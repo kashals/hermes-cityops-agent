@@ -12,14 +12,19 @@ import statistics
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from cityops_mcp.config import TRANSIT_LINE_CATALOG, Settings
+from cityops_mcp.config import DEFAULT_MAX_DOWNLOAD_BYTES, TRANSIT_LINE_CATALOG, Settings
 from cityops_mcp.models import CleaningAuditReport
-from cityops_mcp.security import normalize_station_name, validate_dataset_url
+from cityops_mcp.security import (
+    normalize_station_name,
+    validate_dataset_url,
+    verify_host_resolves_public,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,11 +120,70 @@ def _validate_od_arrow_schema(file_path: Path) -> None:
         )
 
 
+_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _stream_verified_download(
+    client: httpx.Client,
+    start_url: str,
+    target: Path,
+    max_download_bytes: int,
+) -> str:
+    current_url = start_url
+    for hop in range(_MAX_REDIRECTS + 1):
+        safe_url = validate_dataset_url(current_url)
+        host = (urlparse(safe_url).hostname or "").lower()
+        verify_host_resolves_public(host)
+
+        with client.stream("GET", safe_url) as resp:
+            if resp.status_code in _REDIRECT_STATUSES:
+                if hop == _MAX_REDIRECTS:
+                    raise ValueError(f"Dataset download exceeded maximum of {_MAX_REDIRECTS} redirects.")
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError(f"Redirect response from {safe_url} omitted Location header.")
+                current_url = urljoin(safe_url, location)
+                continue
+
+            resp.raise_for_status()
+            declared_length = resp.headers.get("content-length")
+            if declared_length is not None:
+                try:
+                    declared_int = int(declared_length)
+                except ValueError:
+                    declared_int = -1
+                if declared_int > max_download_bytes:
+                    raise ValueError(
+                        f"Dataset payload size ({declared_int} bytes) exceeds limit ({max_download_bytes} bytes)."
+                    )
+
+            tmp = target.with_suffix(target.suffix + ".part")
+            bytes_written = 0
+            try:
+                with tmp.open("wb") as handle:
+                    for chunk in resp.iter_bytes(chunk_size=65_536):
+                        bytes_written += len(chunk)
+                        if bytes_written > max_download_bytes:
+                            raise ValueError(
+                                f"Dataset download exceeded maximum allowed size ({max_download_bytes} bytes)."
+                            )
+                        handle.write(chunk)
+                tmp.replace(target)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            return safe_url
+
+    raise ValueError(f"Dataset download failed redirect validation for {start_url}.")
+
+
 def _download_file(
     primary_url: str,
     fallback_url: str | None,
     dest_path: Path,
     force_refresh: bool = False,
+    max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
 ) -> tuple[Path, str]:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.exists() and dest_path.stat().st_size > 0 and not force_refresh:
@@ -133,19 +197,18 @@ def _download_file(
         urls_to_try.append((safe_fallback, dest_path.with_suffix(fallback_suffix)))
 
     last_error: Exception | None = None
-    with httpx.Client(timeout=45.0, follow_redirects=True, headers={"User-Agent": "cityops-mcp/0.1"}) as client:
+    with httpx.Client(timeout=45.0, follow_redirects=False, headers={"User-Agent": "cityops-mcp/0.1"}) as client:
         for url, target in urls_to_try:
             for attempt in range(3):
                 try:
-                    with client.stream("GET", url) as resp:
-                        resp.raise_for_status()
-                        tmp = target.with_suffix(target.suffix + ".part")
-                        with tmp.open("wb") as handle:
-                            for chunk in resp.iter_bytes(chunk_size=65_536):
-                                handle.write(chunk)
-                        tmp.replace(target)
-                    return target, url
-                except Exception as exc:  # noqa: BLE001
+                    final_url = _stream_verified_download(
+                        client=client,
+                        start_url=url,
+                        target=target,
+                        max_download_bytes=max_download_bytes,
+                    )
+                    return target, final_url
+                except (httpx.HTTPError, OSError) as exc:
                     last_error = exc
                     logger.warning("Download attempt %d failed for %s: %s", attempt + 1, url, exc)
     raise RuntimeError(f"Unable to download dataset from {primary_url}") from last_error
@@ -572,6 +635,7 @@ def run_etl(
             settings.headline_csv_url,
             settings.raw_dir / "ridership_headline.parquet",
             force_refresh=force_refresh,
+            max_download_bytes=settings.max_download_bytes,
         )
 
     if komuter_local_path is not None:
@@ -582,6 +646,7 @@ def run_etl(
             settings.komuter_od_csv_url,
             settings.raw_dir / "komuter_2026.parquet",
             force_refresh=force_refresh,
+            max_download_bytes=settings.max_download_bytes,
         )
 
     conn = sqlite3.connect(settings.analytics_db_path, timeout=15.0)

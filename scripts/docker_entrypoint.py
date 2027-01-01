@@ -7,7 +7,7 @@ import os
 
 from cityops_mcp.config import Settings
 from cityops_mcp.etl import run_etl
-from cityops_mcp.server import create_server
+from cityops_mcp.server import create_server, run_http_server
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -32,13 +32,7 @@ def main() -> None:
 
     server = create_server(settings=settings)
     logger.info("Starting cityops-mcp HTTP server on %s:%d/mcp", settings.mcp_host, settings.mcp_port)
-    server.run(
-        transport="http",
-        host=settings.mcp_host,
-        port=settings.mcp_port,
-        path="/mcp",
-        show_banner=False,
-    )
+    run_http_server(server, host=settings.mcp_host, port=settings.mcp_port, path="/mcp")
 
 
 if __name__ == "__main__":

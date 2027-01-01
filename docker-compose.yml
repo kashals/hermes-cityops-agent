@@ -5,6 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: cityops-mcp
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       CITYOPS_DATA_DIR: /app/data
       CITYOPS_MCP_HOST: 0.0.0.0
