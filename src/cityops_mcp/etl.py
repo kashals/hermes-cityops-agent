@@ -11,6 +11,7 @@ import sqlite3
 import statistics
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -30,6 +31,35 @@ logger = logging.getLogger(__name__)
 
 _HOUR_RE = re.compile(r"^(\d{1,2}):\d{2}(?::\d{2})?$")
 _REQUIRED_OD_COLUMNS = frozenset({"date", "time", "origin", "destination", "ridership"})
+_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+@dataclass(frozen=True, slots=True)
+class _HeadlineDedupeResult:
+    deduped: dict[tuple[str, str], int | None]
+    sorted_dates: list[str]
+    duplicates_removed: int
+    rows_quarantined: int
+
+
+@dataclass(frozen=True, slots=True)
+class _HeadlineCleanResult:
+    records: list[tuple[str, int, str, int | None, int | None, int, str]]
+    pre_launch_nulls_preserved: int
+    in_service_missing_imputed: int
+    zero_dropouts_flagged: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OdCleanResult:
+    records: list[tuple[str, int, int, str, str, int]]
+    rows_raw: int
+    duplicates_removed: int
+    rows_quarantined: int
+    injection_payloads_sanitized: int
+    min_date: str | None
+    max_date: str | None
 
 
 def _utc_now_iso() -> str:
@@ -46,7 +76,6 @@ def _parse_date_value(raw: object) -> str | None:
     text = str(raw).strip()
     if not text:
         return None
-    # Strip trailing timestamp portion if present (e.g. "2026-01-01 00:00:00").
     date_part = text.split(" ")[0].split("T")[0]
     try:
         return dt.date.fromisoformat(date_part).isoformat()
@@ -83,8 +112,7 @@ def _parse_hour(raw: object) -> int | None:
         return None
     if isinstance(raw, dt.time):
         return raw.hour
-    text = str(raw).strip()
-    match = _HOUR_RE.match(text)
+    match = _HOUR_RE.match(str(raw).strip())
     if not match:
         return None
     hour = int(match.group(1))
@@ -120,8 +148,32 @@ def _validate_od_arrow_schema(file_path: Path) -> None:
         )
 
 
-_MAX_REDIRECTS = 3
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+def _check_declared_content_length(resp: httpx.Response, max_download_bytes: int) -> None:
+    declared_length = resp.headers.get("content-length")
+    if declared_length is None:
+        return
+    try:
+        declared_int = int(declared_length)
+    except ValueError:
+        return
+    if declared_int > max_download_bytes:
+        raise ValueError(f"Dataset payload size ({declared_int} bytes) exceeds limit ({max_download_bytes} bytes).")
+
+
+def _write_bounded_stream(resp: httpx.Response, target: Path, max_download_bytes: int) -> None:
+    tmp = target.with_suffix(target.suffix + ".part")
+    bytes_written = 0
+    try:
+        with tmp.open("wb") as handle:
+            for chunk in resp.iter_bytes(chunk_size=65_536):
+                bytes_written += len(chunk)
+                if bytes_written > max_download_bytes:
+                    raise ValueError(f"Dataset download exceeded maximum allowed size ({max_download_bytes} bytes).")
+                handle.write(chunk)
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _stream_verified_download(
@@ -147,32 +199,8 @@ def _stream_verified_download(
                 continue
 
             resp.raise_for_status()
-            declared_length = resp.headers.get("content-length")
-            if declared_length is not None:
-                try:
-                    declared_int = int(declared_length)
-                except ValueError:
-                    declared_int = -1
-                if declared_int > max_download_bytes:
-                    raise ValueError(
-                        f"Dataset payload size ({declared_int} bytes) exceeds limit ({max_download_bytes} bytes)."
-                    )
-
-            tmp = target.with_suffix(target.suffix + ".part")
-            bytes_written = 0
-            try:
-                with tmp.open("wb") as handle:
-                    for chunk in resp.iter_bytes(chunk_size=65_536):
-                        bytes_written += len(chunk)
-                        if bytes_written > max_download_bytes:
-                            raise ValueError(
-                                f"Dataset download exceeded maximum allowed size ({max_download_bytes} bytes)."
-                            )
-                        handle.write(chunk)
-                tmp.replace(target)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+            _check_declared_content_length(resp, max_download_bytes)
+            _write_bounded_stream(resp, target, max_download_bytes)
             return safe_url
 
     raise ValueError(f"Dataset download failed redirect validation for {start_url}.")
@@ -298,25 +326,13 @@ def _iter_tabular_rows(file_path: Path) -> tuple[list[str], list[dict[str, objec
         return columns, [dict(row) for row in reader]
 
 
-def clean_and_load_headline(
-    conn: sqlite3.Connection,
-    file_path: Path,
-    source_url: str,
-    cutoff_date: str | None = None,
-) -> CleaningAuditReport:
-    columns, raw_rows = _iter_tabular_rows(file_path)
-    if "date" not in columns:
-        raise ValueError(f"Headline dataset {file_path.name} missing required 'date' column.")
-
-    known_lines = [col for col in columns if col in TRANSIT_LINE_CATALOG]
-    if not known_lines:
-        raise ValueError(f"Headline dataset {file_path.name} contains no recognized transit line columns.")
-
-    rows_raw = len(raw_rows)
+def _deduplicate_headline_rows(
+    raw_rows: list[dict[str, object]],
+    known_lines: list[str],
+    cutoff_date: str | None,
+) -> _HeadlineDedupeResult:
     duplicates_removed = 0
     rows_quarantined = 0
-
-    # Keyed by (date, line_code) -> latest valid reading (int | None).
     deduped: dict[tuple[str, str], int | None] = {}
     seen_dates: set[str] = set()
 
@@ -328,8 +344,7 @@ def clean_and_load_headline(
         if cutoff_date is not None and parsed_date > cutoff_date:
             continue
 
-        is_duplicate_date = parsed_date in seen_dates
-        if is_duplicate_date:
+        if parsed_date in seen_dates:
             duplicates_removed += 1
         seen_dates.add(parsed_date)
 
@@ -342,58 +357,69 @@ def clean_and_load_headline(
             if key not in deduped or val is not None:
                 deduped[key] = val
 
-    sorted_dates = sorted(seen_dates)
-    commissioned_dates: dict[str, str | None] = {}
-    for line_code in known_lines:
-        first_positive = next(
-            (d for d in sorted_dates if (deduped.get((d, line_code)) or 0) > 0),
-            None,
-        )
-        commissioned_dates[line_code] = first_positive
+    return _HeadlineDedupeResult(
+        deduped=deduped,
+        sorted_dates=sorted(seen_dates),
+        duplicates_removed=duplicates_removed,
+        rows_quarantined=rows_quarantined,
+    )
 
-    pre_launch_nulls_preserved = 0
-    in_service_missing_imputed = 0
-    zero_dropouts_flagged = 0
-    cleaned_records: list[tuple[str, int, str, int | None, int | None, int, str]] = []
 
-    for line_code in known_lines:
-        commissioned = commissioned_dates[line_code]
-        history_by_weekday: dict[int, list[int]] = defaultdict(list)
-        recent_positives: list[int] = []
+def _clean_single_headline_line(
+    line_code: str,
+    sorted_dates: list[str],
+    deduped: dict[tuple[str, str], int | None],
+    commissioned: str | None,
+) -> _HeadlineCleanResult:
+    pre_launch_nulls = 0
+    missing_imputed = 0
+    zero_dropouts = 0
+    records: list[tuple[str, int, str, int | None, int | None, int, str]] = []
+    history_by_weekday: dict[int, list[int]] = defaultdict(list)
+    recent_positives: list[int] = []
 
-        for d_str in sorted_dates:
-            d_obj = dt.date.fromisoformat(d_str)
-            weekday = d_obj.weekday()
-            raw_val = deduped.get((d_str, line_code))
+    for d_str in sorted_dates:
+        weekday = dt.date.fromisoformat(d_str).weekday()
+        raw_val = deduped.get((d_str, line_code))
 
-            if raw_val is None:
-                if commissioned is None or d_str < commissioned:
-                    pre_launch_nulls_preserved += 1
-                    cleaned_records.append((d_str, weekday, line_code, None, None, 1, "pre_launch_null"))
-                else:
-                    weekday_window = history_by_weekday[weekday][-4:]
-                    fallback_window = recent_positives[-14:]
-                    sample = weekday_window if len(weekday_window) >= 2 else fallback_window
-                    imputed = int(round(statistics.median(sample))) if sample else None
-                    in_service_missing_imputed += 1
-                    cleaned_records.append((d_str, weekday, line_code, None, imputed, 0, "missing_imputed"))
-                continue
+        if raw_val is None:
+            if commissioned is None or d_str < commissioned:
+                pre_launch_nulls += 1
+                records.append((d_str, weekday, line_code, None, None, 1, "pre_launch_null"))
+            else:
+                weekday_window = history_by_weekday[weekday][-4:]
+                sample = weekday_window if len(weekday_window) >= 2 else recent_positives[-14:]
+                imputed = int(round(statistics.median(sample))) if sample else None
+                missing_imputed += 1
+                records.append((d_str, weekday, line_code, None, imputed, 0, "missing_imputed"))
+            continue
 
-            if raw_val == 0:
-                trailing_positive_median = (
-                    statistics.median(recent_positives[-28:]) if len(recent_positives) >= 7 else 0.0
-                )
-                if commissioned is not None and d_str >= commissioned and trailing_positive_median >= 500:
-                    zero_dropouts_flagged += 1
-                    cleaned_records.append((d_str, weekday, line_code, 0, 0, 0, "zero_dropout_suspect"))
-                else:
-                    cleaned_records.append((d_str, weekday, line_code, 0, 0, 0, "ok"))
-                continue
+        if raw_val == 0:
+            trailing_med = statistics.median(recent_positives[-28:]) if len(recent_positives) >= 7 else 0.0
+            if commissioned is not None and d_str >= commissioned and trailing_med >= 500:
+                zero_dropouts += 1
+                records.append((d_str, weekday, line_code, 0, 0, 0, "zero_dropout_suspect"))
+            else:
+                records.append((d_str, weekday, line_code, 0, 0, 0, "ok"))
+            continue
 
-            history_by_weekday[weekday].append(raw_val)
-            recent_positives.append(raw_val)
-            cleaned_records.append((d_str, weekday, line_code, raw_val, raw_val, 0, "ok"))
+        history_by_weekday[weekday].append(raw_val)
+        recent_positives.append(raw_val)
+        records.append((d_str, weekday, line_code, raw_val, raw_val, 0, "ok"))
 
+    return _HeadlineCleanResult(
+        records=records,
+        pre_launch_nulls_preserved=pre_launch_nulls,
+        in_service_missing_imputed=missing_imputed,
+        zero_dropouts_flagged=zero_dropouts,
+    )
+
+
+def _persist_headline_records(
+    conn: sqlite3.Connection,
+    cleaned_records: list[tuple[str, int, str, int | None, int | None, int, str]],
+    commissioned_dates: dict[str, str | None],
+) -> None:
     with conn:
         conn.execute("DELETE FROM headline_ridership")
         conn.executemany(
@@ -422,107 +448,141 @@ def clean_and_load_headline(
                 ),
             )
 
+
+def clean_and_load_headline(
+    conn: sqlite3.Connection,
+    file_path: Path,
+    source_url: str,
+    cutoff_date: str | None = None,
+) -> CleaningAuditReport:
+    columns, raw_rows = _iter_tabular_rows(file_path)
+    if "date" not in columns:
+        raise ValueError(f"Headline dataset {file_path.name} missing required 'date' column.")
+
+    known_lines = [col for col in columns if col in TRANSIT_LINE_CATALOG]
+    if not known_lines:
+        raise ValueError(f"Headline dataset {file_path.name} contains no recognized transit line columns.")
+
+    dedupe = _deduplicate_headline_rows(raw_rows, known_lines, cutoff_date)
+    commissioned_dates = {
+        line_code: next((d for d in dedupe.sorted_dates if (dedupe.deduped.get((d, line_code)) or 0) > 0), None)
+        for line_code in known_lines
+    }
+
+    cleaned_records: list[tuple[str, int, str, int | None, int | None, int, str]] = []
+    pre_launch_total = 0
+    imputed_total = 0
+    dropout_total = 0
+    for line_code in known_lines:
+        line_res = _clean_single_headline_line(
+            line_code, dedupe.sorted_dates, dedupe.deduped, commissioned_dates[line_code]
+        )
+        cleaned_records.extend(line_res.records)
+        pre_launch_total += line_res.pre_launch_nulls_preserved
+        imputed_total += line_res.in_service_missing_imputed
+        dropout_total += line_res.zero_dropouts_flagged
+
+    _persist_headline_records(conn, cleaned_records, commissioned_dates)
+
     report = CleaningAuditReport(
         dataset_name="ridership_headline",
         source_url=source_url,
         cutoff_date=cutoff_date,
-        rows_raw=rows_raw,
+        rows_raw=len(raw_rows),
         rows_loaded=len(cleaned_records),
-        duplicates_removed=duplicates_removed,
-        pre_launch_nulls_preserved=pre_launch_nulls_preserved,
-        in_service_missing_imputed=in_service_missing_imputed,
-        zero_dropouts_flagged=zero_dropouts_flagged,
-        rows_quarantined=rows_quarantined,
+        duplicates_removed=dedupe.duplicates_removed,
+        pre_launch_nulls_preserved=pre_launch_total,
+        in_service_missing_imputed=imputed_total,
+        zero_dropouts_flagged=dropout_total,
+        rows_quarantined=dedupe.rows_quarantined,
         injection_payloads_sanitized=0,
-        min_date=sorted_dates[0] if sorted_dates else None,
-        max_date=sorted_dates[-1] if sorted_dates else None,
+        min_date=dedupe.sorted_dates[0] if dedupe.sorted_dates else None,
+        max_date=dedupe.sorted_dates[-1] if dedupe.sorted_dates else None,
         ingested_at=_utc_now_iso(),
     )
     _save_audit_report(conn, report)
     return report
 
 
-def clean_and_load_komuter_od(
-    conn: sqlite3.Connection,
-    file_path: Path,
-    source_url: str,
-    cutoff_date: str | None = None,
-) -> CleaningAuditReport:
-    batches: Iterator[list[dict[str, object]]]
+def _open_od_batches(file_path: Path) -> Iterator[list[dict[str, object]]]:
     if file_path.suffix.lower() == ".parquet":
         _validate_od_arrow_schema(file_path)
-        batches = (batch.to_pylist() for batch in pq.ParquetFile(file_path).iter_batches(batch_size=50_000))
-    else:
-        with file_path.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle)
-            missing_cols = _REQUIRED_OD_COLUMNS - set(reader.fieldnames or [])
-            if missing_cols:
-                raise ValueError(f"Komuter OD CSV missing required columns: {sorted(missing_cols)}")
-            batches = iter([[dict(row) for row in reader]])
+        return (batch.to_pylist() for batch in pq.ParquetFile(file_path).iter_batches(batch_size=50_000))
+    with file_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        missing_cols = _REQUIRED_OD_COLUMNS - set(reader.fieldnames or [])
+        if missing_cols:
+            raise ValueError(f"Komuter OD CSV missing required columns: {sorted(missing_cols)}")
+        return iter([[dict(row) for row in reader]])
 
+
+class _OdMemoCaches:
+    """Memoizes repeated station, date, and hour tokens across 1.5M+ hourly OD rows."""
+
+    __slots__ = ("dates", "hours", "stations")
+
+    def __init__(self) -> None:
+        self.dates: dict[object, str | None] = {}
+        self.hours: dict[object, int | None] = {}
+        self.stations: dict[str, tuple[str, bool]] = {}
+
+    def date(self, raw: object) -> str | None:
+        if raw not in self.dates:
+            self.dates[raw] = _parse_date_value(raw)
+        return self.dates[raw]
+
+    def hour(self, raw: object) -> int | None:
+        if raw not in self.hours:
+            self.hours[raw] = _parse_hour(raw)
+        return self.hours[raw]
+
+    def station(self, raw: object) -> tuple[str, bool]:
+        if raw is None:
+            return "", False
+        key = str(raw)
+        if key not in self.stations:
+            self.stations[key] = normalize_station_name(key)
+        return self.stations[key]
+
+
+def _materialize_od_records(
+    deduped: dict[tuple[str, int, str, str], int],
+) -> list[tuple[str, int, int, str, str, int]]:
+    weekday_cache: dict[str, int] = {}
+    records: list[tuple[str, int, int, str, str, int]] = []
+    for (d_str, hour, origin, destination), ridership in deduped.items():
+        if d_str not in weekday_cache:
+            weekday_cache[d_str] = dt.date.fromisoformat(d_str).weekday()
+        records.append((d_str, weekday_cache[d_str], hour, origin, destination, ridership))
+    return records
+
+
+def _clean_od_batches(
+    batches: Iterator[list[dict[str, object]]],
+    cutoff_date: str | None,
+) -> _OdCleanResult:
     rows_raw = 0
     rows_quarantined = 0
     duplicates_removed = 0
     injection_payloads_sanitized = 0
-    min_date: str | None = None
-    max_date: str | None = None
-
-    # Deduplicate by composite key (date, hour, origin, destination); keep max reading on conflict.
     deduped: dict[tuple[str, int, str, str], int] = {}
-    weekday_cache: dict[str, int] = {}
-    # Memoize station normalization (~60 unique KTMB stations across 1.5M+ hourly rows).
-    station_cache: dict[str, tuple[str, bool]] = {}
-    date_cache: dict[object, str | None] = {}
-    hour_cache: dict[object, int | None] = {}
+    caches = _OdMemoCaches()
 
     for batch in batches:
         for raw in batch:
             rows_raw += 1
-            raw_date = raw.get("date")
-            if raw_date in date_cache:
-                parsed_date = date_cache[raw_date]
-            else:
-                parsed_date = _parse_date_value(raw_date)
-                date_cache[raw_date] = parsed_date
-
-            raw_time = raw.get("time")
-            if raw_time in hour_cache:
-                hour = hour_cache[raw_time]
-            else:
-                hour = _parse_hour(raw_time)
-                hour_cache[raw_time] = hour
-
+            parsed_date = caches.date(raw.get("date"))
+            hour = caches.hour(raw.get("time"))
             ridership, invalid_num = _parse_non_negative_int(raw.get("ridership"))
-
             if parsed_date is None or hour is None or invalid_num or ridership is None:
                 rows_quarantined += 1
                 continue
             if cutoff_date is not None and parsed_date > cutoff_date:
                 continue
 
-            origin_raw = raw.get("origin")
-            dest_raw = raw.get("destination")
-            if origin_raw is None or dest_raw is None:
-                rows_quarantined += 1
-                continue
-
-            origin_key = str(origin_raw)
-            if origin_key in station_cache:
-                origin, origin_flagged = station_cache[origin_key]
-            else:
-                origin, origin_flagged = normalize_station_name(origin_key)
-                station_cache[origin_key] = (origin, origin_flagged)
-
-            dest_key = str(dest_raw)
-            if dest_key in station_cache:
-                destination, dest_flagged = station_cache[dest_key]
-            else:
-                destination, dest_flagged = normalize_station_name(dest_key)
-                station_cache[dest_key] = (destination, dest_flagged)
-            if origin_flagged:
-                injection_payloads_sanitized += 1
-            if dest_flagged:
-                injection_payloads_sanitized += 1
+            origin, origin_flagged = caches.station(raw.get("origin"))
+            destination, dest_flagged = caches.station(raw.get("destination"))
+            injection_payloads_sanitized += int(origin_flagged) + int(dest_flagged)
             if not origin or not destination:
                 rows_quarantined += 1
                 continue
@@ -530,25 +590,28 @@ def clean_and_load_komuter_od(
             key = (parsed_date, hour, origin, destination)
             if key in deduped:
                 duplicates_removed += 1
-                if ridership > deduped[key]:
-                    deduped[key] = ridership
+                deduped[key] = max(deduped[key], ridership)
             else:
                 deduped[key] = ridership
 
-            if min_date is None or parsed_date < min_date:
-                min_date = parsed_date
-            if max_date is None or parsed_date > max_date:
-                max_date = parsed_date
+    dates_loaded = [key[0] for key in deduped]
+    return _OdCleanResult(
+        records=_materialize_od_records(deduped),
+        rows_raw=rows_raw,
+        duplicates_removed=duplicates_removed,
+        rows_quarantined=rows_quarantined,
+        injection_payloads_sanitized=injection_payloads_sanitized,
+        min_date=min(dates_loaded) if dates_loaded else None,
+        max_date=max(dates_loaded) if dates_loaded else None,
+    )
 
-    records: list[tuple[str, int, int, str, str, int]] = []
-    for (d_str, hour, origin, destination), ridership in deduped.items():
-        weekday = weekday_cache.get(d_str)
-        if weekday is None:
-            weekday = dt.date.fromisoformat(d_str).weekday()
-            weekday_cache[d_str] = weekday
-        records.append((d_str, weekday, hour, origin, destination, ridership))
 
+def _persist_od_records(
+    conn: sqlite3.Connection,
+    records: list[tuple[str, int, int, str, str, int]],
+) -> None:
     with conn:
+        # Drop secondary indexes during bulk reload so SQLite builds them once in sorted order.
         conn.execute("DROP INDEX IF EXISTS idx_komuter_date_hour")
         conn.execute("DROP INDEX IF EXISTS idx_komuter_origin_date")
         conn.execute("DROP INDEX IF EXISTS idx_komuter_dest_date")
@@ -564,20 +627,30 @@ def clean_and_load_komuter_od(
         conn.execute("CREATE INDEX idx_komuter_origin_date ON komuter_od_hourly (origin, date)")
         conn.execute("CREATE INDEX idx_komuter_dest_date ON komuter_od_hourly (destination, date)")
 
+
+def clean_and_load_komuter_od(
+    conn: sqlite3.Connection,
+    file_path: Path,
+    source_url: str,
+    cutoff_date: str | None = None,
+) -> CleaningAuditReport:
+    cleaned = _clean_od_batches(_open_od_batches(file_path), cutoff_date)
+    _persist_od_records(conn, cleaned.records)
+
     report = CleaningAuditReport(
         dataset_name="ridership_od_komuter",
         source_url=source_url,
         cutoff_date=cutoff_date,
-        rows_raw=rows_raw,
-        rows_loaded=len(records),
-        duplicates_removed=duplicates_removed,
+        rows_raw=cleaned.rows_raw,
+        rows_loaded=len(cleaned.records),
+        duplicates_removed=cleaned.duplicates_removed,
         pre_launch_nulls_preserved=0,
         in_service_missing_imputed=0,
         zero_dropouts_flagged=0,
-        rows_quarantined=rows_quarantined,
-        injection_payloads_sanitized=injection_payloads_sanitized,
-        min_date=min_date,
-        max_date=max_date,
+        rows_quarantined=cleaned.rows_quarantined,
+        injection_payloads_sanitized=cleaned.injection_payloads_sanitized,
+        min_date=cleaned.min_date,
+        max_date=cleaned.max_date,
         ingested_at=_utc_now_iso(),
     )
     _save_audit_report(conn, report)

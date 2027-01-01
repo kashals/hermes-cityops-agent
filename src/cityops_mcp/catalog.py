@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 from cityops_mcp.config import (
@@ -15,6 +16,20 @@ from cityops_mcp.config import (
 from cityops_mcp.models import CleaningAuditReport, DataHealthSnapshot
 
 
+@dataclass(frozen=True, slots=True)
+class _TableBounds:
+    row_count: int = 0
+    min_date: str | None = None
+    max_date: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AnalyticsOverview:
+    headline: _TableBounds
+    komuter: _TableBounds
+    commissioned_dates: dict[str, str | None]
+
+
 def connect_analytics(db_path: Path) -> sqlite3.Connection:
     if not db_path.exists():
         raise FileNotFoundError(
@@ -24,6 +39,41 @@ def connect_analytics(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 15000")
     return conn
+
+
+def _parse_bounds_row(row: sqlite3.Row | None) -> _TableBounds:
+    if row is None:
+        return _TableBounds()
+    return _TableBounds(
+        row_count=int(row["cnt"]),
+        min_date=str(row["min_d"]) if row["min_d"] else None,
+        max_date=str(row["max_d"]) if row["max_d"] else None,
+    )
+
+
+def _read_analytics_overview(db_path: Path) -> _AnalyticsOverview:
+    if not db_path.exists():
+        return _AnalyticsOverview(headline=_TableBounds(), komuter=_TableBounds(), commissioned_dates={})
+
+    conn = connect_analytics(db_path)
+    try:
+        commissioned_dates = {
+            str(row["line_code"]): (str(row["commissioned_date"]) if row["commissioned_date"] is not None else None)
+            for row in conn.execute("SELECT line_code, commissioned_date FROM transit_lines").fetchall()
+        }
+        headline = _parse_bounds_row(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt, MIN(date) AS min_d, MAX(date) AS max_d FROM headline_ridership"
+            ).fetchone()
+        )
+        komuter = _parse_bounds_row(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt, MIN(date) AS min_d, MAX(date) AS max_d FROM komuter_od_hourly"
+            ).fetchone()
+        )
+        return _AnalyticsOverview(headline=headline, komuter=komuter, commissioned_dates=commissioned_dates)
+    finally:
+        conn.close()
 
 
 def get_latest_etl_reports(db_path: Path) -> list[CleaningAuditReport]:
@@ -68,38 +118,7 @@ def get_latest_etl_reports(db_path: Path) -> list[CleaningAuditReport]:
 
 
 def get_catalog_metadata(db_path: Path) -> dict[str, object]:
-    commissioned_map: dict[str, str | None] = {}
-    headline_bounds: tuple[str | None, str | None, int] = (None, None, 0)
-    komuter_bounds: tuple[str | None, str | None, int] = (None, None, 0)
-
-    if db_path.exists():
-        conn = connect_analytics(db_path)
-        try:
-            for row in conn.execute("SELECT line_code, commissioned_date FROM transit_lines").fetchall():
-                commissioned_map[str(row["line_code"])] = (
-                    str(row["commissioned_date"]) if row["commissioned_date"] is not None else None
-                )
-            hb = conn.execute(
-                "SELECT MIN(date) AS min_d, MAX(date) AS max_d, COUNT(*) AS cnt FROM headline_ridership"
-            ).fetchone()
-            if hb:
-                headline_bounds = (
-                    str(hb["min_d"]) if hb["min_d"] else None,
-                    str(hb["max_d"]) if hb["max_d"] else None,
-                    int(hb["cnt"]),
-                )
-            kb = conn.execute(
-                "SELECT MIN(date) AS min_d, MAX(date) AS max_d, COUNT(*) AS cnt FROM komuter_od_hourly"
-            ).fetchone()
-            if kb:
-                komuter_bounds = (
-                    str(kb["min_d"]) if kb["min_d"] else None,
-                    str(kb["max_d"]) if kb["max_d"] else None,
-                    int(kb["cnt"]),
-                )
-        finally:
-            conn.close()
-
+    overview = _read_analytics_overview(db_path)
     line_entries: list[dict[str, object]] = [
         {
             "line_code": meta.code,
@@ -107,7 +126,7 @@ def get_catalog_metadata(db_path: Path) -> dict[str, object]:
             "operator": meta.operator,
             "mode": meta.mode,
             "corridor": meta.corridor,
-            "commissioned_date": commissioned_map.get(code),
+            "commissioned_date": overview.commissioned_dates.get(code),
         }
         for code, meta in sorted(TRANSIT_LINE_CATALOG.items())
     ]
@@ -125,9 +144,9 @@ def get_catalog_metadata(db_path: Path) -> dict[str, object]:
                 "storage_url": HEADLINE_PARQUET_URL,
                 "table": "headline_ridership",
                 "granularity": "daily",
-                "row_count": headline_bounds[2],
-                "min_date": headline_bounds[0],
-                "max_date": headline_bounds[1],
+                "row_count": overview.headline.row_count,
+                "min_date": overview.headline.min_date,
+                "max_date": overview.headline.max_date,
                 "columns": {
                     "date": "ISO date string (YYYY-MM-DD)",
                     "weekday": "Integer weekday (0=Monday .. 6=Sunday)",
@@ -145,9 +164,9 @@ def get_catalog_metadata(db_path: Path) -> dict[str, object]:
                 "storage_url": KOMUTER_OD_PARQUET_URL,
                 "table": "komuter_od_hourly",
                 "granularity": "hourly",
-                "row_count": komuter_bounds[2],
-                "min_date": komuter_bounds[0],
-                "max_date": komuter_bounds[1],
+                "row_count": overview.komuter.row_count,
+                "min_date": overview.komuter.min_date,
+                "max_date": overview.komuter.max_date,
                 "columns": {
                     "date": "ISO date string (YYYY-MM-DD)",
                     "weekday": "Integer weekday (0=Monday .. 6=Sunday)",
@@ -169,38 +188,16 @@ def get_health_snapshot(
     memory_db_exists: bool,
     sqlite_vec_version: str | None = None,
 ) -> DataHealthSnapshot:
-    headline_count, headline_min, headline_max = 0, None, None
-    komuter_count, komuter_min, komuter_max = 0, None, None
-
-    if db_path.exists():
-        conn = connect_analytics(db_path)
-        try:
-            hb = conn.execute(
-                "SELECT COUNT(*) AS cnt, MIN(date) AS min_d, MAX(date) AS max_d FROM headline_ridership"
-            ).fetchone()
-            if hb:
-                headline_count = int(hb["cnt"])
-                headline_min = str(hb["min_d"]) if hb["min_d"] else None
-                headline_max = str(hb["max_d"]) if hb["max_d"] else None
-            kb = conn.execute(
-                "SELECT COUNT(*) AS cnt, MIN(date) AS min_d, MAX(date) AS max_d FROM komuter_od_hourly"
-            ).fetchone()
-            if kb:
-                komuter_count = int(kb["cnt"])
-                komuter_min = str(kb["min_d"]) if kb["min_d"] else None
-                komuter_max = str(kb["max_d"]) if kb["max_d"] else None
-        finally:
-            conn.close()
-
+    overview = _read_analytics_overview(db_path)
     return DataHealthSnapshot(
         analytics_db_exists=db_path.exists(),
         memory_db_exists=memory_db_exists,
-        headline_row_count=headline_count,
-        headline_min_date=headline_min,
-        headline_max_date=headline_max,
-        komuter_od_row_count=komuter_count,
-        komuter_od_min_date=komuter_min,
-        komuter_od_max_date=komuter_max,
+        headline_row_count=overview.headline.row_count,
+        headline_min_date=overview.headline.min_date,
+        headline_max_date=overview.headline.max_date,
+        komuter_od_row_count=overview.komuter.row_count,
+        komuter_od_min_date=overview.komuter.min_date,
+        komuter_od_max_date=overview.komuter.max_date,
         memory_findings_count=memory_counts[0],
         memory_entities_count=memory_counts[1],
         memory_revisions_count=memory_counts[2],

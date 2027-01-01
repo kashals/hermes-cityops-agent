@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import sqlite3
 import statistics
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 from cityops_mcp.catalog import connect_analytics
 from cityops_mcp.config import (
@@ -24,7 +27,6 @@ from cityops_mcp.models import (
     CorridorAnomaly,
     DetectAnomaliesInput,
     DetectAnomaliesResponse,
-    FlowDirection,
     HourlyLoadBucket,
     LineCoMovement,
     SeverityLevel,
@@ -32,7 +34,97 @@ from cityops_mcp.models import (
 )
 from cityops_mcp.security import UNTRUSTED_DATA_NOTICE
 
-_WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_WEEKDAY_NAMES: Final[tuple[str, ...]] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_SEVERITY_RANK: Final[dict[SeverityLevel, int]] = {
+    SeverityLevel.CRITICAL: 4,
+    SeverityLevel.HIGH: 3,
+    SeverityLevel.MEDIUM: 2,
+    SeverityLevel.LOW: 1,
+}
+
+_SQL_HEADLINE_HISTORY: Final[str] = """
+SELECT date, weekday, line_code, ridership_raw, ridership_clean,
+       is_pre_launch, quality_flag
+FROM headline_ridership
+WHERE line_code IN (SELECT value FROM json_each(?))
+  AND date >= ?
+  AND date <= ?
+ORDER BY line_code, date
+"""
+
+_SQL_MODAL_SERIES: Final[str] = """
+SELECT date, weekday, line_code, ridership_raw, ridership_clean, quality_flag
+FROM headline_ridership
+WHERE line_code IN (SELECT value FROM json_each(?))
+  AND date >= ?
+  AND date <= ?
+ORDER BY date ASC
+"""
+
+_OD_WHERE_PREDICATE: Final[str] = """
+WHERE date >= :start_date
+  AND date <= :end_date
+  AND hour >= :start_hour
+  AND hour <= :end_hour
+  AND (
+      :station_pat = ''
+      OR (:direction = 'outbound' AND origin LIKE :station_pat ESCAPE '\\' COLLATE NOCASE)
+      OR (:direction = 'inbound' AND destination LIKE :station_pat ESCAPE '\\' COLLATE NOCASE)
+      OR (:direction = 'both' AND (
+          origin LIKE :station_pat ESCAPE '\\' COLLATE NOCASE
+          OR destination LIKE :station_pat ESCAPE '\\' COLLATE NOCASE
+      ))
+  )
+"""
+
+_SQL_OD_TOTAL: Final[str] = "SELECT COALESCE(SUM(ridership), 0) AS total FROM komuter_od_hourly " + _OD_WHERE_PREDICATE
+_SQL_OD_TOP_PAIRS: Final[str] = (
+    "SELECT origin, destination, SUM(ridership) AS total_ridership FROM komuter_od_hourly "
+    + _OD_WHERE_PREDICATE
+    + " GROUP BY origin, destination ORDER BY total_ridership DESC LIMIT :top_k"
+)
+_SQL_OD_PAIR_PEAKS: Final[str] = (
+    "SELECT origin, destination, hour, SUM(ridership) AS hr_total FROM komuter_od_hourly "
+    + _OD_WHERE_PREDICATE
+    + " GROUP BY origin, destination, hour"
+)
+_SQL_OD_DISTINCT_DAYS: Final[str] = (
+    "SELECT COUNT(DISTINCT date) AS n_days FROM komuter_od_hourly " + _OD_WHERE_PREDICATE
+)
+_SQL_OD_BASE_PAIRS: Final[str] = (
+    "SELECT origin, destination, SUM(ridership) AS total_ridership FROM komuter_od_hourly "
+    + _OD_WHERE_PREDICATE
+    + " GROUP BY origin, destination"
+)
+_SQL_OD_HOURLY: Final[str] = (
+    "SELECT hour, SUM(ridership) AS total_ridership FROM komuter_od_hourly "
+    + _OD_WHERE_PREDICATE
+    + " GROUP BY hour ORDER BY hour ASC"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _DayEvaluationContext:
+    date_str: str
+    weekday: int
+    line_code: str
+    line_name: str
+    operator: str
+    quality_flag: str
+    raw_val: int | None
+    baseline_med: float
+    scale: float
+
+
+@dataclass(frozen=True, slots=True)
+class _OdQuerySnapshot:
+    total_ridership: int
+    od_rows: list[sqlite3.Row]
+    peak_rows: list[sqlite3.Row]
+    hourly_rows: list[sqlite3.Row]
+    base_days: int
+    base_od_rows: list[sqlite3.Row]
+    base_hr_rows: list[sqlite3.Row]
 
 
 def _robust_scale(values: list[int], median_val: float) -> float:
@@ -77,6 +169,293 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _select_baseline_samples(
+    history: list[tuple[dt.date, int, int]],
+    recent: list[tuple[dt.date, int, int]],
+    weekday: int,
+    quality_flag: str,
+) -> list[int]:
+    same_weekday = [hv for _, hw, hv in recent if hw == weekday]
+    same_day_type = [hv for _, hw, hv in recent if (hw >= 5) == (weekday >= 5)]
+    samples = same_weekday if len(same_weekday) >= 3 else (same_day_type or [hv for _, _, hv in recent])
+    # Retain pre-outage readings when a line has suffered a multi-month dropout beyond baseline_window_days.
+    if len(samples) < 3 and quality_flag in {"zero_dropout_suspect", "missing_imputed"}:
+        return [hv for _, _, hv in history[-28:] if hv > 0]
+    return samples
+
+
+def _evaluate_day(ctx: _DayEvaluationContext, z_threshold: float) -> CorridorAnomaly | None:
+    if ctx.quality_flag == "zero_dropout_suspect":
+        a_type = AnomalyType.TELEMETRY_ZERO_DROPOUT
+        z_val = round((0.0 - ctx.baseline_med) / ctx.scale, 2)
+        pct = -100.0
+        observed: int | None = 0
+    elif ctx.quality_flag == "missing_imputed":
+        a_type = AnomalyType.MISSING_GAP
+        z_val = -4.0
+        pct = -100.0
+        observed = None
+    elif ctx.raw_val is not None:
+        z_val = round((ctx.raw_val - ctx.baseline_med) / ctx.scale, 2)
+        if abs(z_val) < z_threshold:
+            return None
+        a_type = AnomalyType.DROP if z_val < 0 else AnomalyType.SURGE
+        pct = round(((ctx.raw_val - ctx.baseline_med) / ctx.baseline_med) * 100.0, 2)
+        observed = ctx.raw_val
+    else:
+        return None
+
+    severity = _calibrate_severity(pct, abs(z_val), a_type, ctx.baseline_med)
+    return CorridorAnomaly(
+        anomaly_id=f"{ctx.line_code}:{ctx.date_str}:{a_type.value}",
+        date=ctx.date_str,
+        weekday=_WEEKDAY_NAMES[ctx.weekday],
+        line_code=ctx.line_code,
+        line_name=ctx.line_name,
+        operator=ctx.operator,
+        observed_ridership=observed,
+        expected_baseline=round(ctx.baseline_med, 1),
+        pct_change=pct,
+        z_score=z_val,
+        anomaly_type=a_type,
+        severity=severity,
+        suggested_incident_key=f"anomaly:{ctx.line_code}:{a_type.value}:{ctx.date_str[:7]}",
+    )
+
+
+def _scan_line_anomalies(
+    line_code: str,
+    line_rows: list[sqlite3.Row],
+    params: DetectAnomaliesInput,
+) -> list[CorridorAnomaly]:
+    meta = TRANSIT_LINE_CATALOG[line_code]
+    history: list[tuple[dt.date, int, int]] = []
+    detected: list[CorridorAnomaly] = []
+
+    for row in line_rows:
+        date_str = str(row["date"])
+        date_obj = dt.date.fromisoformat(date_str)
+        weekday = int(row["weekday"])
+        is_pre_launch = int(row["is_pre_launch"]) == 1
+        quality_flag = str(row["quality_flag"])
+        raw_val = int(row["ridership_raw"]) if row["ridership_raw"] is not None else None
+        clean_val = int(row["ridership_clean"]) if row["ridership_clean"] is not None else None
+
+        cutoff_lb = date_obj - dt.timedelta(days=params.baseline_window_days)
+        recent = [(hd, hw, hv) for hd, hw, hv in history if hd >= cutoff_lb and hv > 0]
+
+        if params.start_date <= date_str <= params.end_date and not is_pre_launch:
+            samples = _select_baseline_samples(history, recent, weekday, quality_flag)
+            if len(samples) >= 3:
+                baseline_med = float(statistics.median(samples))
+                day_ctx = _DayEvaluationContext(
+                    date_str=date_str,
+                    weekday=weekday,
+                    line_code=line_code,
+                    line_name=meta.name,
+                    operator=meta.operator,
+                    quality_flag=quality_flag,
+                    raw_val=raw_val,
+                    baseline_med=baseline_med,
+                    scale=_robust_scale(samples, baseline_med),
+                )
+                anomaly = _evaluate_day(day_ctx, params.z_threshold)
+                if anomaly is not None:
+                    detected.append(anomaly)
+
+        # Feed only healthy readings into trailing baseline so ongoing outages do not mask themselves.
+        if quality_flag == "ok" and clean_val is not None and clean_val > 0:
+            history.append((date_obj, weekday, clean_val))
+
+    return detected
+
+
+def _build_od_bind_params(
+    start_date: str,
+    end_date: str,
+    params: AnalyzeStationOdInput,
+) -> dict[str, object]:
+    station_pat = f"%{_escape_like(params.station.strip())}%" if params.station else ""
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "start_hour": params.start_hour,
+        "end_hour": params.end_hour,
+        "station_pat": station_pat,
+        "direction": params.direction.value,
+    }
+
+
+def _fetch_od_snapshot(
+    conn: sqlite3.Connection,
+    target_bind: dict[str, object],
+    base_bind: dict[str, object],
+    top_k: int,
+) -> _OdQuerySnapshot:
+    tot_row = conn.execute(_SQL_OD_TOTAL, target_bind).fetchone()
+    total_ridership = int(tot_row["total"]) if tot_row else 0
+    od_rows = conn.execute(_SQL_OD_TOP_PAIRS, {**target_bind, "top_k": top_k}).fetchall()
+    peak_rows = conn.execute(_SQL_OD_PAIR_PEAKS, target_bind).fetchall()
+    hourly_rows = conn.execute(_SQL_OD_HOURLY, target_bind).fetchall()
+
+    base_days_row = conn.execute(_SQL_OD_DISTINCT_DAYS, base_bind).fetchone()
+    base_days = int(base_days_row["n_days"]) if base_days_row else 0
+    base_od_rows = conn.execute(_SQL_OD_BASE_PAIRS, base_bind).fetchall() if base_days > 0 else []
+    base_hr_rows = conn.execute(_SQL_OD_HOURLY, base_bind).fetchall() if base_days > 0 else []
+
+    return _OdQuerySnapshot(
+        total_ridership=total_ridership,
+        od_rows=od_rows,
+        peak_rows=peak_rows,
+        hourly_rows=hourly_rows,
+        base_days=base_days,
+        base_od_rows=base_od_rows,
+        base_hr_rows=base_hr_rows,
+    )
+
+
+def _scale_baseline_maps(
+    snapshot: _OdQuerySnapshot,
+    window_days: int,
+) -> tuple[dict[tuple[str, str], float], dict[int, float]]:
+    if snapshot.base_days <= 0:
+        return {}, {}
+    factor = window_days / snapshot.base_days
+    base_od = {
+        (str(row["origin"]), str(row["destination"])): float(row["total_ridership"]) * factor
+        for row in snapshot.base_od_rows
+    }
+    base_hr = {int(row["hour"]): float(row["total_ridership"]) * factor for row in snapshot.base_hr_rows}
+    return base_od, base_hr
+
+
+def _build_top_od_pairs(
+    od_rows: list[sqlite3.Row],
+    peak_rows: list[sqlite3.Row],
+    base_od: dict[tuple[str, str], float],
+) -> list[StationOdPair]:
+    peaks: dict[tuple[str, str], tuple[int, int]] = {}
+    for row in peak_rows:
+        pair = (str(row["origin"]), str(row["destination"]))
+        hr, vol = int(row["hour"]), int(row["hr_total"])
+        if pair not in peaks or vol > peaks[pair][1]:
+            peaks[pair] = (hr, vol)
+
+    pairs: list[StationOdPair] = []
+    for row in od_rows:
+        orig, dest, vol = str(row["origin"]), str(row["destination"]), int(row["total_ridership"])
+        pk_hr, pk_vol = peaks.get((orig, dest), (0, 0))
+        base_val = base_od.get((orig, dest))
+        pct = round(((vol - base_val) / base_val) * 100.0, 2) if base_val and base_val > 0 else None
+        pairs.append(
+            StationOdPair(
+                origin=orig,
+                destination=dest,
+                total_ridership=vol,
+                peak_hour=f"{pk_hr:02d}:00",
+                peak_hour_ridership=pk_vol,
+                baseline_avg_ridership=round(base_val, 1) if base_val is not None else None,
+                pct_change_vs_baseline=pct,
+            )
+        )
+    return pairs
+
+
+def _build_hourly_profile(
+    hourly_rows: list[sqlite3.Row],
+    base_hr: dict[int, float],
+) -> list[HourlyLoadBucket]:
+    profile: list[HourlyLoadBucket] = []
+    for row in hourly_rows:
+        hr, vol = int(row["hour"]), int(row["total_ridership"])
+        base_val = base_hr.get(hr)
+        pct = round(((vol - base_val) / base_val) * 100.0, 2) if base_val and base_val > 0 else None
+        profile.append(
+            HourlyLoadBucket(
+                hour=f"{hr:02d}:00",
+                total_ridership=vol,
+                baseline_avg_ridership=round(base_val, 1) if base_val is not None else None,
+                pct_change_vs_baseline=pct,
+            )
+        )
+    return profile
+
+
+def _collect_healthy_prior_readings(
+    line_series: dict[str, tuple[int, int | None, int | None, str]],
+    target_date: str,
+    target_weekday: int,
+) -> list[int]:
+    same_weekday: list[int] = []
+    all_prior: list[int] = []
+    for date_str, (wd, _, clean_val, qf) in line_series.items():
+        if date_str >= target_date or qf != "ok" or not clean_val or clean_val <= 0:
+            continue
+        all_prior.append(clean_val)
+        if wd == target_weekday:
+            same_weekday.append(clean_val)
+    return same_weekday if len(same_weekday) >= 2 else all_prior
+
+
+def _compute_line_delta(
+    line_series: dict[str, tuple[int, int | None, int | None, str]],
+    target_date: str,
+    target_weekday: int,
+) -> tuple[int | None, float, float]:
+    entry = line_series.get(target_date)
+    target_val = entry[1] if entry else None
+    base_vals = _collect_healthy_prior_readings(line_series, target_date, target_weekday)
+    baseline = float(statistics.median(base_vals)) if base_vals else 0.0
+    if target_val is None or baseline <= 0.0:
+        return target_val, round(baseline, 1), 0.0
+    pct_change = round(((target_val - baseline) / baseline) * 100.0, 2)
+    return target_val, round(baseline, 1), pct_change
+
+
+def _paired_clean_values(
+    primary_map: dict[str, tuple[int, int | None, int | None, str]],
+    comp_map: dict[str, tuple[int, int | None, int | None, str]],
+    corr_start: str,
+) -> tuple[list[float], list[float]]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for date_str, (_, _, primary_clean, _) in primary_map.items():
+        if date_str < corr_start or primary_clean is None:
+            continue
+        comp_entry = comp_map.get(date_str)
+        if comp_entry is not None and comp_entry[2] is not None:
+            xs.append(float(primary_clean))
+            ys.append(float(comp_entry[2]))
+    return xs, ys
+
+
+def _classify_co_movement(primary_pct: float, comp_pct: float) -> str:
+    if primary_pct <= -15.0 and comp_pct >= 5.0:
+        return "potential_modal_spillover_increase"
+    if primary_pct <= -15.0 and comp_pct <= -15.0:
+        return "concurrent_network_drop"
+    if primary_pct >= 15.0 and comp_pct >= 15.0:
+        return "concurrent_network_surge"
+    return "normal_variance"
+
+
+def _classify_network_pattern(
+    primary_pct: float,
+    concurrent_drops: int,
+    opposite_moves: int,
+    comparison_count: int,
+) -> str:
+    if primary_pct <= -20.0 and concurrent_drops >= max(2, comparison_count // 2):
+        return "citywide_demand_suppression"
+    if primary_pct <= -20.0 and opposite_moves >= 1:
+        return "localized_disruption_with_modal_spillover"
+    if primary_pct <= -20.0:
+        return "isolated_line_drop_or_telemetry_outage"
+    if primary_pct >= 20.0:
+        return "demand_surge_event"
+    return "baseline_within_normal_band"
+
+
 class CityOpsAnalytics:
     def __init__(self, analytics_db_path: Path) -> None:
         self._db_path = analytics_db_path
@@ -90,18 +469,9 @@ class CityOpsAnalytics:
 
         conn = connect_analytics(self._db_path)
         try:
-            placeholders = ",".join("?" for _ in target_lines)
             rows = conn.execute(
-                f"""
-                SELECT date, weekday, line_code, ridership_raw, ridership_clean,
-                       is_pre_launch, quality_flag
-                FROM headline_ridership
-                WHERE line_code IN ({placeholders})
-                  AND date >= ?
-                  AND date <= ?
-                ORDER BY line_code, date
-                """,
-                [*target_lines, lookback_start, params.end_date],
+                _SQL_HEADLINE_HISTORY,
+                (json.dumps(target_lines), lookback_start, params.end_date),
             ).fetchall()
         finally:
             conn.close()
@@ -111,62 +481,12 @@ class CityOpsAnalytics:
             by_line[str(row["line_code"])].append(row)
 
         anomalies: list[CorridorAnomaly] = []
-
         for line_code in target_lines:
-            line_rows = by_line.get(line_code, [])
-            if not line_rows:
-                continue
-            meta = TRANSIT_LINE_CATALOG[line_code]
-            history: list[tuple[dt.date, int, int]] = []
+            line_rows = by_line.get(line_code)
+            if line_rows:
+                anomalies.extend(_scan_line_anomalies(line_code, line_rows, params))
 
-            for row in line_rows:
-                d_str = str(row["date"])
-                d_obj = dt.date.fromisoformat(d_str)
-                weekday = int(row["weekday"])
-                is_pre_launch = int(row["is_pre_launch"]) == 1
-                quality_flag = str(row["quality_flag"])
-                raw_val = int(row["ridership_raw"]) if row["ridership_raw"] is not None else None
-                clean_val = int(row["ridership_clean"]) if row["ridership_clean"] is not None else None
-
-                cutoff_lb = d_obj - dt.timedelta(days=params.baseline_window_days)
-                recent = [(hd, hw, hv) for hd, hw, hv in history if hd >= cutoff_lb and hv > 0]
-
-                if params.start_date <= d_str <= params.end_date and not is_pre_launch:
-                    same_wd = [hv for _, hw, hv in recent if hw == weekday]
-                    same_type = [hv for _, hw, hv in recent if (hw >= 5) == (weekday >= 5)]
-                    samples = same_wd if len(same_wd) >= 3 else (same_type or [hv for _, _, hv in recent])
-                    if len(samples) < 3 and quality_flag in {"zero_dropout_suspect", "missing_imputed"}:
-                        samples = [hv for _, _, hv in history[-28:] if hv > 0]
-
-                    if len(samples) >= 3:
-                        baseline_med = float(statistics.median(samples))
-                        scale = _robust_scale(samples, baseline_med)
-                        anomaly = self._evaluate_day(
-                            d_str=d_str,
-                            weekday=weekday,
-                            line_code=line_code,
-                            line_name=meta.name,
-                            operator=meta.operator,
-                            quality_flag=quality_flag,
-                            raw_val=raw_val,
-                            baseline_med=baseline_med,
-                            scale=scale,
-                            z_threshold=params.z_threshold,
-                        )
-                        if anomaly is not None:
-                            anomalies.append(anomaly)
-
-                # Feed only healthy readings into trailing baseline so ongoing outages do not mask themselves.
-                if quality_flag == "ok" and clean_val is not None and clean_val > 0:
-                    history.append((d_obj, weekday, clean_val))
-
-        rank = {
-            SeverityLevel.CRITICAL: 4,
-            SeverityLevel.HIGH: 3,
-            SeverityLevel.MEDIUM: 2,
-            SeverityLevel.LOW: 1,
-        }
-        anomalies.sort(key=lambda a: (rank[a.severity], abs(a.z_score)), reverse=True)
+        anomalies.sort(key=lambda a: (_SEVERITY_RANK[a.severity], abs(a.z_score)), reverse=True)
         paged = anomalies[params.offset : params.offset + params.max_results]
         next_off = params.offset + len(paged)
         has_more = next_off < len(anomalies)
@@ -182,57 +502,6 @@ class CityOpsAnalytics:
             data_provenance=DATA_GOV_MY_ATTRIBUTION,
         )
 
-    @staticmethod
-    def _evaluate_day(
-        *,
-        d_str: str,
-        weekday: int,
-        line_code: str,
-        line_name: str,
-        operator: str,
-        quality_flag: str,
-        raw_val: int | None,
-        baseline_med: float,
-        scale: float,
-        z_threshold: float,
-    ) -> CorridorAnomaly | None:
-        if quality_flag == "zero_dropout_suspect":
-            a_type = AnomalyType.TELEMETRY_ZERO_DROPOUT
-            z_val = round((0.0 - baseline_med) / scale, 2)
-            pct = -100.0
-            observed: int | None = 0
-        elif quality_flag == "missing_imputed":
-            a_type = AnomalyType.MISSING_GAP
-            z_val = -4.0
-            pct = -100.0
-            observed = None
-        elif raw_val is not None:
-            z_val = round((raw_val - baseline_med) / scale, 2)
-            if abs(z_val) < z_threshold:
-                return None
-            a_type = AnomalyType.DROP if z_val < 0 else AnomalyType.SURGE
-            pct = round(((raw_val - baseline_med) / baseline_med) * 100.0, 2)
-            observed = raw_val
-        else:
-            return None
-
-        sev = _calibrate_severity(pct, abs(z_val), a_type, baseline_med)
-        return CorridorAnomaly(
-            anomaly_id=f"{line_code}:{d_str}:{a_type.value}",
-            date=d_str,
-            weekday=_WEEKDAY_NAMES[weekday],
-            line_code=line_code,
-            line_name=line_name,
-            operator=operator,
-            observed_ridership=observed,
-            expected_baseline=round(baseline_med, 1),
-            pct_change=pct,
-            z_score=z_val,
-            anomaly_type=a_type,
-            severity=sev,
-            suggested_incident_key=f"anomaly:{line_code}:{a_type.value}:{d_str[:7]}",
-        )
-
     def analyze_station_od_flows(self, params: AnalyzeStationOdInput) -> AnalyzeStationOdResponse:
         start_dt = dt.date.fromisoformat(params.start_date)
         end_dt = dt.date.fromisoformat(params.end_date)
@@ -240,149 +509,24 @@ class CityOpsAnalytics:
         base_end = (start_dt - dt.timedelta(days=1)).isoformat()
         base_start = (start_dt - dt.timedelta(days=14)).isoformat()
 
-        clauses = ["date >= ?", "date <= ?", "hour >= ?", "hour <= ?"]
-        filter_args: list[object] = []
-
-        if params.station:
-            like_pat = f"%{_escape_like(params.station.strip())}%"
-            if params.direction == FlowDirection.OUTBOUND:
-                clauses.append("origin LIKE ? ESCAPE '\\' COLLATE NOCASE")
-                filter_args.append(like_pat)
-            elif params.direction == FlowDirection.INBOUND:
-                clauses.append("destination LIKE ? ESCAPE '\\' COLLATE NOCASE")
-                filter_args.append(like_pat)
-            else:
-                clauses.append(
-                    "(origin LIKE ? ESCAPE '\\' COLLATE NOCASE OR destination LIKE ? ESCAPE '\\' COLLATE NOCASE)"
-                )
-                filter_args.extend([like_pat, like_pat])
-
-        where_sql = " AND ".join(clauses)
-        target_args = [params.start_date, params.end_date, params.start_hour, params.end_hour, *filter_args]
-        base_args = [base_start, base_end, params.start_hour, params.end_hour, *filter_args]
+        target_bind = _build_od_bind_params(params.start_date, params.end_date, params)
+        base_bind = _build_od_bind_params(base_start, base_end, params)
 
         conn = connect_analytics(self._db_path)
         try:
-            tot_row = conn.execute(
-                f"SELECT COALESCE(SUM(ridership), 0) AS total FROM komuter_od_hourly WHERE {where_sql}",
-                target_args,
-            ).fetchone()
-            total_ridership = int(tot_row["total"]) if tot_row else 0
-
-            od_rows = conn.execute(
-                f"""
-                SELECT origin, destination, SUM(ridership) AS total_ridership
-                FROM komuter_od_hourly
-                WHERE {where_sql}
-                GROUP BY origin, destination
-                ORDER BY total_ridership DESC
-                LIMIT ?
-                """,
-                [*target_args, params.top_k],
-            ).fetchall()
-
-            peak_rows = conn.execute(
-                f"""
-                SELECT origin, destination, hour, SUM(ridership) AS hr_total
-                FROM komuter_od_hourly
-                WHERE {where_sql}
-                GROUP BY origin, destination, hour
-                """,
-                target_args,
-            ).fetchall()
-
-            base_days_row = conn.execute(
-                f"SELECT COUNT(DISTINCT date) AS n_days FROM komuter_od_hourly WHERE {where_sql}",
-                base_args,
-            ).fetchone()
-            base_days = int(base_days_row["n_days"]) if base_days_row else 0
-
-            base_od: dict[tuple[str, str], float] = {}
-            base_hr: dict[int, float] = {}
-            if base_days > 0:
-                for row in conn.execute(
-                    f"""
-                    SELECT origin, destination, SUM(ridership) AS total_ridership
-                    FROM komuter_od_hourly
-                    WHERE {where_sql}
-                    GROUP BY origin, destination
-                    """,
-                    base_args,
-                ).fetchall():
-                    base_od[(str(row["origin"]), str(row["destination"]))] = (
-                        float(row["total_ridership"]) / base_days
-                    ) * window_days
-                for row in conn.execute(
-                    f"""
-                    SELECT hour, SUM(ridership) AS total_ridership
-                    FROM komuter_od_hourly
-                    WHERE {where_sql}
-                    GROUP BY hour
-                    """,
-                    base_args,
-                ).fetchall():
-                    base_hr[int(row["hour"])] = (float(row["total_ridership"]) / base_days) * window_days
-
-            hourly_rows = conn.execute(
-                f"""
-                SELECT hour, SUM(ridership) AS total_ridership
-                FROM komuter_od_hourly
-                WHERE {where_sql}
-                GROUP BY hour
-                ORDER BY hour ASC
-                """,
-                target_args,
-            ).fetchall()
+            snapshot = _fetch_od_snapshot(conn, target_bind, base_bind, params.top_k)
         finally:
             conn.close()
 
-        peaks: dict[tuple[str, str], tuple[int, int]] = {}
-        for row in peak_rows:
-            pair = (str(row["origin"]), str(row["destination"]))
-            hr, vol = int(row["hour"]), int(row["hr_total"])
-            if pair not in peaks or vol > peaks[pair][1]:
-                peaks[pair] = (hr, vol)
-
-        top_pairs: list[StationOdPair] = []
-        for row in od_rows:
-            orig, dest, vol = str(row["origin"]), str(row["destination"]), int(row["total_ridership"])
-            pk_hr, pk_vol = peaks.get((orig, dest), (0, 0))
-            base_val = base_od.get((orig, dest))
-            pct = round(((vol - base_val) / base_val) * 100.0, 2) if base_val and base_val > 0 else None
-            top_pairs.append(
-                StationOdPair(
-                    origin=orig,
-                    destination=dest,
-                    total_ridership=vol,
-                    peak_hour=f"{pk_hr:02d}:00",
-                    peak_hour_ridership=pk_vol,
-                    baseline_avg_ridership=round(base_val, 1) if base_val is not None else None,
-                    pct_change_vs_baseline=pct,
-                )
-            )
-
-        hourly_profile: list[HourlyLoadBucket] = []
-        for row in hourly_rows:
-            hr, vol = int(row["hour"]), int(row["total_ridership"])
-            base_val = base_hr.get(hr)
-            pct = round(((vol - base_val) / base_val) * 100.0, 2) if base_val and base_val > 0 else None
-            hourly_profile.append(
-                HourlyLoadBucket(
-                    hour=f"{hr:02d}:00",
-                    total_ridership=vol,
-                    baseline_avg_ridership=round(base_val, 1) if base_val is not None else None,
-                    pct_change_vs_baseline=pct,
-                )
-            )
-
+        base_od, base_hr = _scale_baseline_maps(snapshot, window_days)
         return AnalyzeStationOdResponse(
             start_date=params.start_date,
             end_date=params.end_date,
             station_filter=params.station,
             direction=params.direction,
-            total_window_ridership=total_ridership,
-            top_od_pairs=top_pairs,
-            hourly_profile=hourly_profile,
+            total_window_ridership=snapshot.total_ridership,
+            top_od_pairs=_build_top_od_pairs(snapshot.od_rows, snapshot.peak_rows, base_od),
+            hourly_profile=_build_hourly_profile(snapshot.hourly_rows, base_hr),
             untrusted_data_notice=UNTRUSTED_DATA_NOTICE,
         )
 
@@ -401,17 +545,9 @@ class CityOpsAnalytics:
 
         conn = connect_analytics(self._db_path)
         try:
-            placeholders = ",".join("?" for _ in all_lines)
             rows = conn.execute(
-                f"""
-                SELECT date, weekday, line_code, ridership_raw, ridership_clean, quality_flag
-                FROM headline_ridership
-                WHERE line_code IN ({placeholders})
-                  AND date >= ?
-                  AND date <= ?
-                ORDER BY date ASC
-                """,
-                [*all_lines, baseline_start, params.target_date],
+                _SQL_MODAL_SERIES,
+                (json.dumps(all_lines), baseline_start, params.target_date),
             ).fetchall()
         finally:
             conn.close()
@@ -425,77 +561,36 @@ class CityOpsAnalytics:
                 str(row["quality_flag"]),
             )
 
-        def _delta(code: str) -> tuple[int | None, float, float]:
-            lmap = series.get(code, {})
-            entry = lmap.get(params.target_date)
-            t_val = entry[1] if entry else None
-            same_wd = [
-                cv
-                for d, (wd, _, cv, qf) in lmap.items()
-                if d < params.target_date and wd == target_wd and qf == "ok" and cv and cv > 0
-            ]
-            fallback = [
-                cv for d, (_, _, cv, qf) in lmap.items() if d < params.target_date and qf == "ok" and cv and cv > 0
-            ]
-            base_vals = same_wd if len(same_wd) >= 2 else fallback
-            base = float(statistics.median(base_vals)) if base_vals else 0.0
-            if t_val is None or base <= 0.0:
-                return t_val, round(base, 1), 0.0
-            return t_val, round(base, 1), round(((t_val - base) / base) * 100.0, 2)
-
-        _, _, primary_pct = _delta(params.primary_line)
+        _, _, primary_pct = _compute_line_delta(series.get(params.primary_line, {}), params.target_date, target_wd)
         primary_map = series.get(params.primary_line, {})
         comparisons: list[LineCoMovement] = []
         concurrent_drops = 0
         opposite_moves = 0
 
         for code in comp_lines:
-            t_val, base, pct = _delta(code)
-            if base <= 0.0:
+            comp_map = series.get(code, {})
+            target_val, baseline, comp_pct = _compute_line_delta(comp_map, params.target_date, target_wd)
+            if baseline <= 0.0:
                 continue
-            xs, ys = [], []
-            cmap = series.get(code, {})
-            for d_s, (_, _, p_clean, _) in primary_map.items():
-                if d_s < corr_start or p_clean is None:
-                    continue
-                ce = cmap.get(d_s)
-                if ce is not None and ce[2] is not None:
-                    xs.append(float(p_clean))
-                    ys.append(float(ce[2]))
-            corr = _pearson(xs, ys)
-            if primary_pct <= -15.0 and pct >= 5.0:
-                interp = "potential_modal_spillover_increase"
+            xs, ys = _paired_clean_values(primary_map, comp_map, corr_start)
+            interpretation = _classify_co_movement(primary_pct, comp_pct)
+            if interpretation == "potential_modal_spillover_increase":
                 opposite_moves += 1
-            elif primary_pct <= -15.0 and pct <= -15.0:
-                interp = "concurrent_network_drop"
+            elif interpretation == "concurrent_network_drop":
                 concurrent_drops += 1
-            elif primary_pct >= 15.0 and pct >= 15.0:
-                interp = "concurrent_network_surge"
-            else:
-                interp = "normal_variance"
             comparisons.append(
                 LineCoMovement(
                     line_code=code,
                     line_name=TRANSIT_LINE_CATALOG[code].name,
-                    target_ridership=t_val,
-                    baseline_ridership=base,
-                    pct_change=pct,
-                    pearson_correlation=corr,
-                    interpretation=interp,
+                    target_ridership=target_val,
+                    baseline_ridership=baseline,
+                    pct_change=comp_pct,
+                    pearson_correlation=_pearson(xs, ys),
+                    interpretation=interpretation,
                 )
             )
 
-        if primary_pct <= -20.0 and concurrent_drops >= max(2, len(comparisons) // 2):
-            pattern = "citywide_demand_suppression"
-        elif primary_pct <= -20.0 and opposite_moves >= 1:
-            pattern = "localized_disruption_with_modal_spillover"
-        elif primary_pct <= -20.0:
-            pattern = "isolated_line_drop_or_telemetry_outage"
-        elif primary_pct >= 20.0:
-            pattern = "demand_surge_event"
-        else:
-            pattern = "baseline_within_normal_band"
-
+        pattern = _classify_network_pattern(primary_pct, concurrent_drops, opposite_moves, len(comparisons))
         return CorrelateModalShiftResponse(
             target_date=params.target_date,
             primary_line=params.primary_line,

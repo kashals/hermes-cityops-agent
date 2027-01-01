@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import re
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 import sqlite_vec
@@ -41,12 +42,37 @@ _RRF_VEC_WEIGHT = 0.65
 _RRF_FTS_WEIGHT = 0.35
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedFinding:
+    finding_type: FindingType
+    title: str
+    summary: str
+    severity: SeverityLevel
+    status: FindingStatus
+    change_reason: str
+    incident_key: str | None
+    entities: list[EntityRecord]
+    raw_names: list[str]
+    entity_ids: frozenset[str]
+    snapshot: dict[str, str | int | float | bool | None]
+    query_vec: list[float]
+    query_blob: bytes
+    security_warnings: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _DedupMatch:
+    finding_id: int
+    matched_by: str
+    similarity_score: float
+
+
 def _utc_now_iso() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
 
 
-def _slugify(value: str) -> str:
-    return _SLUG_RE.sub("_", value.lower()).strip("_")
+def _slugify(raw: str) -> str:
+    return _SLUG_RE.sub("_", raw.lower()).strip("_")
 
 
 def _build_line_alias_map() -> dict[str, tuple[str, str]]:
@@ -108,6 +134,72 @@ def _canonicalize_filter_token(raw_filter: str) -> str:
     if ":" in lower:
         return lower
     return _slugify(cleaned)
+
+
+def _matches_recall_filters(
+    finding: FindingRecord,
+    params: RecallMemoryInput,
+    entity_token: str | None,
+) -> bool:
+    if params.finding_types and finding.finding_type not in params.finding_types:
+        return False
+    if params.status_filter and finding.status != params.status_filter:
+        return False
+    if entity_token:
+        return any(
+            entity_token in ent.entity_id.lower() or entity_token in _slugify(ent.canonical_name)
+            for ent in finding.entities
+        )
+    return True
+
+
+def _query_vector_candidates(
+    conn: sqlite3.Connection,
+    query_vec: list[float],
+    candidate_k: int,
+) -> tuple[dict[int, int], dict[int, float]]:
+    vec_ranks: dict[int, int] = {}
+    vec_sims: dict[int, float] = {}
+    if not any(v != 0.0 for v in query_vec):
+        return vec_ranks, vec_sims
+
+    query_blob = sqlite_vec.serialize_float32(query_vec)
+    vec_rows = conn.execute(
+        """
+        SELECT finding_id, distance
+        FROM findings_vec
+        WHERE embedding MATCH ?
+          AND k = ?
+        """,
+        (query_blob, candidate_k),
+    ).fetchall()
+    for rank_idx, row in enumerate(vec_rows, start=1):
+        if row["distance"] is None:
+            continue
+        fid = int(row["finding_id"])
+        vec_ranks[fid] = rank_idx
+        vec_sims[fid] = round(max(0.0, 1.0 - float(row["distance"])), 4)
+    return vec_ranks, vec_sims
+
+
+def _query_fts_candidates(
+    conn: sqlite3.Connection,
+    fts_query: str,
+    candidate_k: int,
+) -> dict[int, int]:
+    if not fts_query:
+        return {}
+    fts_rows = conn.execute(
+        """
+        SELECT rowid AS finding_id, bm25(findings_fts) AS bm25_score
+        FROM findings_fts
+        WHERE findings_fts MATCH ?
+        ORDER BY bm25_score ASC
+        LIMIT ?
+        """,
+        (fts_query, candidate_k),
+    ).fetchall()
+    return {int(row["finding_id"]): rank_idx for rank_idx, row in enumerate(fts_rows, start=1)}
 
 
 class HybridMemoryStore:
@@ -212,6 +304,124 @@ class HybridMemoryStore:
         ent_names = ", ".join(f"{e.canonical_name} ({e.entity_id})" for e in entities)
         return f"{title}. {summary}. Entities: {ent_names}"
 
+    def _prepare_finding(self, params: RecordFindingInput) -> _PreparedFinding:
+        security_warnings: list[str] = []
+        clean_title = sanitize_untrusted_text(params.title, max_length=200)
+        clean_summary = sanitize_untrusted_text(params.summary, max_length=4000)
+        clean_reason = sanitize_untrusted_text(params.change_reason, max_length=400)
+        for field_name, sanitized in (
+            ("title", clean_title),
+            ("summary", clean_summary),
+            ("change_reason", clean_reason),
+        ):
+            if sanitized.injection_flagged:
+                security_warnings.append(f"Sanitized suspicious pattern in {field_name}: {sanitized.matched_rules}")
+
+        canonical_entities: list[EntityRecord] = []
+        raw_names: list[str] = []
+        seen_eids: set[str] = set()
+        for ent_in in params.entities:
+            canon, flagged = canonicalize_entity(ent_in)
+            if flagged:
+                security_warnings.append(f"Sanitized suspicious pattern in entity name '{ent_in.name[:40]}'")
+            if canon.entity_id not in seen_eids:
+                seen_eids.add(canon.entity_id)
+                canonical_entities.append(canon)
+                raw_names.append(sanitize_untrusted_text(ent_in.name, max_length=120).text)
+
+        incident_key = (
+            sanitize_untrusted_text(params.incident_key, max_length=160).text if params.incident_key else None
+        )
+        embed_text = self._compose_embed_text(clean_title.text, clean_summary.text, canonical_entities)
+        query_vec = self._embedder.embed([embed_text])[0]
+        return _PreparedFinding(
+            finding_type=params.finding_type,
+            title=clean_title.text,
+            summary=clean_summary.text,
+            severity=params.severity,
+            status=params.status,
+            change_reason=clean_reason.text,
+            incident_key=incident_key,
+            entities=canonical_entities,
+            raw_names=raw_names,
+            entity_ids=frozenset(seen_eids),
+            snapshot=params.metric_snapshot or {},
+            query_vec=query_vec,
+            query_blob=sqlite_vec.serialize_float32(query_vec),
+            security_warnings=security_warnings,
+        )
+
+    def _find_existing_match(self, conn: sqlite3.Connection, prepared: _PreparedFinding) -> _DedupMatch | None:
+        if prepared.incident_key:
+            key_row = conn.execute(
+                "SELECT finding_id FROM findings WHERE incident_key = ?",
+                (prepared.incident_key,),
+            ).fetchone()
+            if key_row is not None:
+                return _DedupMatch(
+                    finding_id=int(key_row["finding_id"]),
+                    matched_by="incident_key",
+                    similarity_score=1.0,
+                )
+        return self._find_semantic_match(conn, prepared)
+
+    def _find_semantic_match(self, conn: sqlite3.Connection, prepared: _PreparedFinding) -> _DedupMatch | None:
+        if not prepared.entity_ids or not any(v != 0.0 for v in prepared.query_vec):
+            return None
+
+        vec_rows = conn.execute(
+            """
+            WITH knn AS (
+                SELECT finding_id, distance
+                FROM findings_vec
+                WHERE embedding MATCH ?
+                  AND k = 10
+            )
+            SELECT knn.finding_id, knn.distance, f.finding_type, f.status, f.incident_key
+            FROM knn
+            INNER JOIN findings f ON f.finding_id = knn.finding_id
+            ORDER BY knn.distance ASC
+            """,
+            (prepared.query_blob,),
+        ).fetchall()
+
+        for vr in vec_rows:
+            if not self._is_semantic_dedup_candidate(vr, prepared):
+                continue
+            sim = max(0.0, 1.0 - float(vr["distance"]))
+            if sim < self._semantic_dedup_threshold:
+                continue
+            cand_id = int(vr["finding_id"])
+            cand_eids = {
+                str(r["entity_id"])
+                for r in conn.execute(
+                    "SELECT entity_id FROM finding_entities WHERE finding_id = ?",
+                    (cand_id,),
+                ).fetchall()
+            }
+            if cand_eids & prepared.entity_ids:
+                return _DedupMatch(
+                    finding_id=cand_id,
+                    matched_by="semantic_entity_match",
+                    similarity_score=round(sim, 4),
+                )
+        return None
+
+    @staticmethod
+    def _is_semantic_dedup_candidate(row: sqlite3.Row, prepared: _PreparedFinding) -> bool:
+        if str(row["finding_type"]) != prepared.finding_type.value:
+            return False
+        if str(row["status"]) == FindingStatus.RESOLVED.value:
+            return False
+        # Preserve caller-supplied distinct incident keys so separate incidents on the same entity do not collide.
+        if (
+            prepared.incident_key is not None
+            and row["incident_key"] is not None
+            and str(row["incident_key"]) != prepared.incident_key
+        ):
+            return False
+        return row["distance"] is not None
+
     def _upsert_entities(self, conn: sqlite3.Connection, entities: list[EntityRecord], raw_names: list[str]) -> None:
         for ent, raw_name in zip(entities, raw_names, strict=True):
             existing = conn.execute(
@@ -239,23 +449,20 @@ class HybridMemoryStore:
     def _reindex_finding(
         self,
         conn: sqlite3.Connection,
-        finding_id: int,
-        title: str,
-        summary: str,
-        entities: list[EntityRecord],
+        finding: FindingRecord,
         vector: list[float],
     ) -> None:
         vec_blob = sqlite_vec.serialize_float32(vector)
-        entity_names_text = " ".join(f"{e.canonical_name} {e.entity_id}" for e in entities)
-        conn.execute("DELETE FROM findings_vec WHERE finding_id = ?", (finding_id,))
+        entity_names_text = " ".join(f"{e.canonical_name} {e.entity_id}" for e in finding.entities)
+        conn.execute("DELETE FROM findings_vec WHERE finding_id = ?", (finding.finding_id,))
         conn.execute(
             "INSERT INTO findings_vec (finding_id, embedding) VALUES (?, ?)",
-            (finding_id, vec_blob),
+            (finding.finding_id, vec_blob),
         )
-        conn.execute("DELETE FROM findings_fts WHERE rowid = ?", (finding_id,))
+        conn.execute("DELETE FROM findings_fts WHERE rowid = ?", (finding.finding_id,))
         conn.execute(
             "INSERT INTO findings_fts (rowid, title, summary, entity_names) VALUES (?, ?, ?, ?)",
-            (finding_id, title, summary, entity_names_text),
+            (finding.finding_id, finding.title, finding.summary, entity_names_text),
         )
 
     def _load_finding(self, conn: sqlite3.Connection, finding_id: int) -> FindingRecord:
@@ -322,297 +529,171 @@ class HybridMemoryStore:
             ],
         )
 
-    def upsert_finding(self, params: RecordFindingInput) -> MemoryUpsertResult:
-        security_warnings: list[str] = []
-        clean_title = sanitize_untrusted_text(params.title, max_length=200)
-        clean_summary = sanitize_untrusted_text(params.summary, max_length=4000)
-        clean_reason = sanitize_untrusted_text(params.change_reason, max_length=400)
-        if clean_title.injection_flagged:
-            security_warnings.append(f"Sanitized suspicious pattern in title: {clean_title.matched_rules}")
-        if clean_summary.injection_flagged:
-            security_warnings.append(f"Sanitized suspicious pattern in summary: {clean_summary.matched_rules}")
-        if clean_reason.injection_flagged:
-            security_warnings.append(f"Sanitized suspicious pattern in change_reason: {clean_reason.matched_rules}")
+    def _apply_finding_update(
+        self,
+        conn: sqlite3.Connection,
+        match: _DedupMatch,
+        prepared: _PreparedFinding,
+        now: str,
+    ) -> MemoryUpsertResult:
+        existing = self._load_finding(conn, match.finding_id)
+        existing_eids = {e.entity_id for e in existing.entities}
+        merged_eids = existing_eids | set(prepared.entity_ids)
+        merged_snapshot = {**existing.metric_snapshot, **prepared.snapshot}
 
-        canonical_entities: list[EntityRecord] = []
-        raw_names: list[str] = []
-        seen_eids: set[str] = set()
-        for ent_in in params.entities:
-            canon, flagged = canonicalize_entity(ent_in)
-            if flagged:
-                security_warnings.append(f"Sanitized suspicious pattern in entity name '{ent_in.name[:40]}'")
-            if canon.entity_id not in seen_eids:
-                seen_eids.add(canon.entity_id)
-                canonical_entities.append(canon)
-                raw_names.append(sanitize_untrusted_text(ent_in.name, max_length=120).text)
-
-        incident_key = (
-            sanitize_untrusted_text(params.incident_key, max_length=160).text if params.incident_key else None
+        no_material_change = (
+            existing.title == prepared.title
+            and existing.summary == prepared.summary
+            and existing.severity == prepared.severity
+            and existing.status == prepared.status
+            and existing.metric_snapshot == merged_snapshot
+            and merged_eids == existing_eids
         )
-        snapshot = params.metric_snapshot or {}
-        embed_text = self._compose_embed_text(clean_title.text, clean_summary.text, canonical_entities)
-        query_vec = self._embedder.embed([embed_text])[0]
-        query_blob = sqlite_vec.serialize_float32(query_vec)
+        if no_material_change:
+            return MemoryUpsertResult(
+                action=UpsertAction.DUPLICATE_IGNORED,
+                matched_by=match.matched_by,
+                similarity_score=match.similarity_score,
+                security_warnings=prepared.security_warnings,
+                finding=existing,
+            )
 
+        new_rev = existing.revision + 1
+        conn.execute(
+            """
+            INSERT INTO finding_revisions (
+                finding_id, revision, change_reason,
+                previous_status, new_status,
+                previous_severity, new_severity,
+                previous_summary, new_summary, changed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                match.finding_id,
+                new_rev,
+                prepared.change_reason,
+                existing.status.value,
+                prepared.status.value,
+                existing.severity.value,
+                prepared.severity.value,
+                existing.summary,
+                prepared.summary,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE findings
+            SET title = ?, summary = ?, severity = ?, status = ?,
+                metric_snapshot_json = ?, revision = ?, updated_at = ?
+            WHERE finding_id = ?
+            """,
+            (
+                prepared.title,
+                prepared.summary,
+                prepared.severity.value,
+                prepared.status.value,
+                json.dumps(merged_snapshot, sort_keys=True),
+                new_rev,
+                now,
+                match.finding_id,
+            ),
+        )
+        for eid in merged_eids - existing_eids:
+            conn.execute(
+                "INSERT OR IGNORE INTO finding_entities (finding_id, entity_id) VALUES (?, ?)",
+                (match.finding_id, eid),
+            )
+
+        updated = self._load_finding(conn, match.finding_id)
+        updated_vec = self._embedder.embed(
+            [self._compose_embed_text(updated.title, updated.summary, updated.entities)]
+        )[0]
+        self._reindex_finding(conn, updated, updated_vec)
+        return MemoryUpsertResult(
+            action=UpsertAction.UPDATED,
+            matched_by=match.matched_by,
+            similarity_score=match.similarity_score,
+            security_warnings=prepared.security_warnings,
+            finding=updated,
+        )
+
+    def _insert_new_finding(
+        self,
+        conn: sqlite3.Connection,
+        prepared: _PreparedFinding,
+        now: str,
+    ) -> MemoryUpsertResult:
+        cur = conn.execute(
+            """
+            INSERT INTO findings (
+                incident_key, finding_type, title, summary, severity, status,
+                metric_snapshot_json, revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                prepared.incident_key,
+                prepared.finding_type.value,
+                prepared.title,
+                prepared.summary,
+                prepared.severity.value,
+                prepared.status.value,
+                json.dumps(prepared.snapshot, sort_keys=True),
+                now,
+                now,
+            ),
+        )
+        if cur.lastrowid is None:
+            raise RuntimeError("SQLite INSERT into findings did not return a rowid.")
+        new_id = int(cur.lastrowid)
+        for ent in prepared.entities:
+            conn.execute(
+                "INSERT OR IGNORE INTO finding_entities (finding_id, entity_id) VALUES (?, ?)",
+                (new_id, ent.entity_id),
+            )
+        created = self._load_finding(conn, new_id)
+        self._reindex_finding(conn, created, prepared.query_vec)
+        return MemoryUpsertResult(
+            action=UpsertAction.CREATED,
+            matched_by=None,
+            similarity_score=None,
+            security_warnings=prepared.security_warnings,
+            finding=created,
+        )
+
+    def upsert_finding(self, params: RecordFindingInput) -> MemoryUpsertResult:
+        prepared = self._prepare_finding(params)
         now = _utc_now_iso()
         conn = self._connect()
         try:
-            matched_id: int | None = None
-            matched_by: str | None = None
-            similarity_score: float | None = None
-
-            if incident_key:
-                key_row = conn.execute(
-                    "SELECT finding_id FROM findings WHERE incident_key = ?",
-                    (incident_key,),
-                ).fetchone()
-                if key_row is not None:
-                    matched_id = int(key_row["finding_id"])
-                    matched_by = "incident_key"
-                    similarity_score = 1.0
-
-            if matched_id is None and seen_eids and any(v != 0.0 for v in query_vec):
-                vec_rows = conn.execute(
-                    """
-                    WITH knn AS (
-                        SELECT finding_id, distance
-                        FROM findings_vec
-                        WHERE embedding MATCH ?
-                          AND k = 10
-                    )
-                    SELECT knn.finding_id, knn.distance, f.finding_type, f.status, f.incident_key
-                    FROM knn
-                    INNER JOIN findings f ON f.finding_id = knn.finding_id
-                    ORDER BY knn.distance ASC
-                    """,
-                    (query_blob,),
-                ).fetchall()
-
-                for vr in vec_rows:
-                    if str(vr["finding_type"]) != params.finding_type.value:
-                        continue
-                    if str(vr["status"]) == FindingStatus.RESOLVED.value:
-                        continue
-                    if (
-                        incident_key is not None
-                        and vr["incident_key"] is not None
-                        and str(vr["incident_key"]) != incident_key
-                    ):
-                        continue
-                    if vr["distance"] is None:
-                        continue
-                    sim = max(0.0, 1.0 - float(vr["distance"]))
-                    if sim < self._semantic_dedup_threshold:
-                        continue
-                    cand_id = int(vr["finding_id"])
-                    cand_eids = {
-                        str(r["entity_id"])
-                        for r in conn.execute(
-                            "SELECT entity_id FROM finding_entities WHERE finding_id = ?",
-                            (cand_id,),
-                        ).fetchall()
-                    }
-                    if cand_eids & seen_eids:
-                        matched_id = cand_id
-                        matched_by = "semantic_entity_match"
-                        similarity_score = round(sim, 4)
-                        break
-
+            match = self._find_existing_match(conn, prepared)
             with conn:
-                self._upsert_entities(conn, canonical_entities, raw_names)
-
-                if matched_id is not None:
-                    existing = self._load_finding(conn, matched_id)
-                    existing_eids = {e.entity_id for e in existing.entities}
-                    merged_eids = existing_eids | seen_eids
-                    merged_snapshot = {**existing.metric_snapshot, **snapshot}
-
-                    no_material_change = (
-                        existing.title == clean_title.text
-                        and existing.summary == clean_summary.text
-                        and existing.severity == params.severity
-                        and existing.status == params.status
-                        and existing.metric_snapshot == merged_snapshot
-                        and merged_eids == existing_eids
-                    )
-                    if no_material_change:
-                        return MemoryUpsertResult(
-                            action=UpsertAction.DUPLICATE_IGNORED,
-                            matched_by=matched_by,
-                            similarity_score=similarity_score,
-                            security_warnings=security_warnings,
-                            finding=existing,
-                        )
-
-                    new_rev = existing.revision + 1
-                    conn.execute(
-                        """
-                        INSERT INTO finding_revisions (
-                            finding_id, revision, change_reason,
-                            previous_status, new_status,
-                            previous_severity, new_severity,
-                            previous_summary, new_summary, changed_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            matched_id,
-                            new_rev,
-                            clean_reason.text,
-                            existing.status.value,
-                            params.status.value,
-                            existing.severity.value,
-                            params.severity.value,
-                            existing.summary,
-                            clean_summary.text,
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        UPDATE findings
-                        SET title = ?, summary = ?, severity = ?, status = ?,
-                            metric_snapshot_json = ?, revision = ?, updated_at = ?
-                        WHERE finding_id = ?
-                        """,
-                        (
-                            clean_title.text,
-                            clean_summary.text,
-                            params.severity.value,
-                            params.status.value,
-                            json.dumps(merged_snapshot, sort_keys=True),
-                            new_rev,
-                            now,
-                            matched_id,
-                        ),
-                    )
-                    for eid in merged_eids - existing_eids:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO finding_entities (finding_id, entity_id) VALUES (?, ?)",
-                            (matched_id, eid),
-                        )
-
-                    updated = self._load_finding(conn, matched_id)
-                    updated_vec = self._embedder.embed(
-                        [self._compose_embed_text(updated.title, updated.summary, updated.entities)]
-                    )[0]
-                    self._reindex_finding(
-                        conn, matched_id, updated.title, updated.summary, updated.entities, updated_vec
-                    )
-                    return MemoryUpsertResult(
-                        action=UpsertAction.UPDATED,
-                        matched_by=matched_by,
-                        similarity_score=similarity_score,
-                        security_warnings=security_warnings,
-                        finding=updated,
-                    )
-
-                cur = conn.execute(
-                    """
-                    INSERT INTO findings (
-                        incident_key, finding_type, title, summary, severity, status,
-                        metric_snapshot_json, revision, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                    """,
-                    (
-                        incident_key,
-                        params.finding_type.value,
-                        clean_title.text,
-                        clean_summary.text,
-                        params.severity.value,
-                        params.status.value,
-                        json.dumps(snapshot, sort_keys=True),
-                        now,
-                        now,
-                    ),
-                )
-                if cur.lastrowid is None:
-                    raise RuntimeError("SQLite INSERT into findings did not return a rowid.")
-                new_id = int(cur.lastrowid)
-                for ent in canonical_entities:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO finding_entities (finding_id, entity_id) VALUES (?, ?)",
-                        (new_id, ent.entity_id),
-                    )
-                self._reindex_finding(conn, new_id, clean_title.text, clean_summary.text, canonical_entities, query_vec)
-                created = self._load_finding(conn, new_id)
-
-            return MemoryUpsertResult(
-                action=UpsertAction.CREATED,
-                matched_by=None,
-                similarity_score=None,
-                security_warnings=security_warnings,
-                finding=created,
-            )
+                self._upsert_entities(conn, prepared.entities, prepared.raw_names)
+                if match is not None:
+                    return self._apply_finding_update(conn, match, prepared, now)
+                return self._insert_new_finding(conn, prepared, now)
         finally:
             conn.close()
 
     def recall(self, params: RecallMemoryInput) -> RecallMemoryResponse:
         clean_query = sanitize_untrusted_text(params.query, max_length=500).text
         query_vec = self._embedder.embed([clean_query])[0]
-        query_blob = sqlite_vec.serialize_float32(query_vec)
         fts_query = escape_fts5_query(clean_query)
         candidate_k = min(max((params.offset + params.top_k) * 4, 20), 200)
+        entity_token = _canonicalize_filter_token(params.entity_filter) if params.entity_filter else None
 
         conn = self._connect()
         try:
-            vec_ranks: dict[int, int] = {}
-            vec_sims: dict[int, float] = {}
-            if any(v != 0.0 for v in query_vec):
-                vec_rows = conn.execute(
-                    """
-                    SELECT finding_id, distance
-                    FROM findings_vec
-                    WHERE embedding MATCH ?
-                      AND k = ?
-                    """,
-                    (query_blob, candidate_k),
-                ).fetchall()
-                for rank_idx, row in enumerate(vec_rows, start=1):
-                    if row["distance"] is None:
-                        continue
-                    fid = int(row["finding_id"])
-                    vec_ranks[fid] = rank_idx
-                    vec_sims[fid] = round(max(0.0, 1.0 - float(row["distance"])), 4)
-
-            fts_ranks: dict[int, int] = {}
-            if fts_query:
-                fts_rows = conn.execute(
-                    """
-                    SELECT rowid AS finding_id, bm25(findings_fts) AS bm25_score
-                    FROM findings_fts
-                    WHERE findings_fts MATCH ?
-                    ORDER BY bm25_score ASC
-                    LIMIT ?
-                    """,
-                    (fts_query, candidate_k),
-                ).fetchall()
-                for rank_idx, row in enumerate(fts_rows, start=1):
-                    fts_ranks[int(row["finding_id"])] = rank_idx
-
-            candidate_ids = set(vec_ranks) | set(fts_ranks)
-            entity_token = _canonicalize_filter_token(params.entity_filter) if params.entity_filter else None
-
+            vec_ranks, vec_sims = _query_vector_candidates(conn, query_vec, candidate_k)
+            fts_ranks = _query_fts_candidates(conn, fts_query, candidate_k)
             scored: list[MemorySearchHit] = []
-            for fid in candidate_ids:
+            for fid in set(vec_ranks) | set(fts_ranks):
                 finding = self._load_finding(conn, fid)
-                if params.finding_types and finding.finding_type not in params.finding_types:
+                if not _matches_recall_filters(finding, params, entity_token):
                     continue
-                if params.status_filter and finding.status != params.status_filter:
-                    continue
-                if entity_token:
-                    matched_ent = any(
-                        entity_token in e.entity_id.lower() or entity_token in _slugify(e.canonical_name)
-                        for e in finding.entities
-                    )
-                    if not matched_ent:
-                        continue
-
-                rrf = 0.0
-                if fid in vec_ranks:
-                    rrf += _RRF_VEC_WEIGHT / (_RRF_K + vec_ranks[fid])
-                if fid in fts_ranks:
-                    rrf += _RRF_FTS_WEIGHT / (_RRF_K + fts_ranks[fid])
-
+                rrf = (_RRF_VEC_WEIGHT / (_RRF_K + vec_ranks[fid]) if fid in vec_ranks else 0.0) + (
+                    _RRF_FTS_WEIGHT / (_RRF_K + fts_ranks[fid]) if fid in fts_ranks else 0.0
+                )
                 scored.append(
                     MemorySearchHit(
                         rrf_score=round(rrf, 6),
